@@ -1,3 +1,4 @@
+# VPS example only: replace REVIEWED_RELEASE and CONFIG_FILE; review before install.
 [Unit]
 Description=Update the Courier Router FNS street dictionary
 After=network-online.target
@@ -5,11 +6,11 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-User=toligrim
-Group=toligrim
-WorkingDirectory=/home/toligrim/projects/CargoRoute/courier-router
-EnvironmentFile=/home/toligrim/projects/CargoRoute/courier-router/.env
-ExecStart=/home/toligrim/projects/CargoRoute/courier-router/.venv/bin/courier-route dictionary update
+User=courier-router
+Group=courier-router
+WorkingDirectory=/var/lib/courier-router
+EnvironmentFile=/etc/courier-router/CONFIG_FILE
+ExecStart=/opt/courier-router/releases/REVIEWED_RELEASE/.venv/bin/courier-route dictionary update
 TimeoutStartSec=1h
 Nice=10
 IOSchedulingClass=idle

@@ -71,76 +71,15 @@ courier-web serve
 
 Для рабочего доступа через интернет верните `WEB_HTTPS_ONLY=1` и публикуйте приложение только через HTTPS reverse proxy.
 
-## systemd на Raspberry Pi
+## Серверное развёртывание
 
-Пример `/etc/systemd/system/courier-router-web.service`:
-
-```ini
-[Unit]
-Description=Courier Router Web
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=toligrim
-WorkingDirectory=/path/to/courier-router
-EnvironmentFile=/path/to/courier-router/.env
-ExecStart=/path/to/courier-router/.venv/bin/courier-web serve
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=multi-user.target
-```
-
-После создания:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now courier-router-web
-sudo systemctl status courier-router-web
-```
-
-При обновлении проверьте дополнительные настройки systemd:
-
-```bash
-systemctl show courier-router-web -p WorkingDirectory -p ExecStart -p DropInPaths
-```
-
-`PYTHONPATH` в старом drop-in может направлять импорт в другую копию проекта,
-даже если `WorkingDirectory` и `ExecStart` указывают на обновлённую папку.
-Удалите устаревшую настройку, затем выполните `daemon-reload` и перезапустите
-сервис. После этого проверьте загрузку файла через работающий веб-интерфейс:
-одного успешного запуска тестов из папки проекта недостаточно.
-
-## Публикация через VPS
-
-Рекомендуемая схема для домашнего Raspberry Pi:
-
-```text
-телефон/ноутбук
-      |
-    HTTPS
-      |
-Caddy на VPS
-      |
-Tailscale / WireGuard / FRP
-      |
-Raspberry Pi 127.0.0.1:8080
-```
-
+Постоянный веб-сервис размещается на VPS. Приложение слушает loopback,
+nginx обеспечивает reverse proxy; внешний доступ только по HTTPS.
 Не открывайте порт FastAPI напрямую в интернет.
 
-Если VPS видит Raspberry Pi по Tailscale/WireGuard, Caddyfile на VPS может выглядеть так:
-
-```caddyfile
-route.example.ru {
-    reverse_proxy <RASPBERRY_TUNNEL_IP>:8080
-}
-```
-
-Если используется FRP, `reverse_proxy` должен указывать на локальный порт VPS, на который FRP публикует `127.0.0.1:8080` Raspberry Pi.
+Схема, systemd, релизы, данные, проверки и rollback: [ops/README.md](ops/README.md).
+Фактические адреса, версии и конфигурацию сверяйте по
+[состоянию окружений](docs/DEPLOYMENT_STATE.md) и на VPS.
 
 ## Формат таблицы
 
