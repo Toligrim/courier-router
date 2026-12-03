@@ -1,29 +1,68 @@
-# Local deployment
+# Эксплуатация Courier Router на VPS
 
-The `courier-router-web.service` unit runs the authenticated web UI on
-`127.0.0.1:8100`. Cloudflare Tunnel terminates HTTPS at
-`https://courier.kurva-cloud.ru` and forwards to that loopback port.
+## Архитектура размещения
 
-The active host already has a shared `cloudflared.service`; its ingress entry
-is kept in `/etc/cloudflared/config.yml` and the DNS route belongs to the
-existing `ledger-miniapp` tunnel. The app-specific ingress fragment is stored
-in `cloudflared-courier-route.yml` as a reviewable record of the route.
+Клиент → HTTPS → серверный reverse proxy → FastAPI/Uvicorn на loopback.
+Production работает под systemd, за nginx. Рабочая машина предназначена
+для разработки, Git и локальных проверок. DEV — отдельное серверное
+окружение, планируется на VPS; готовность проверяется отдельно.
 
-The former `/etc/systemd/system/courier-router-web.service.d/parser-release.conf`
-override was disabled on 2026-10-20. The active service now imports code from
-`courier-router/src`, using this checkout's `.env`, virtual environment and data.
-`courier-router-parser-release` is an inactive historical checkout. Before deploying,
-inspect `systemctl cat courier-router-web.service` and the running process's
-`PYTHONPATH`; a CLI check alone does not verify the code served by the website.
+Точные параметры окружений и ограничения: [DEPLOYMENT_STATE.md](../docs/DEPLOYMENT_STATE.md).
+Не меняйте публичные listeners, TLS и общую сетевую конфигурацию без согласования.
 
-Geocoding is configured as `GEOCODER=yandex`, `DADATA_USE_CLEAN=0`,
-`YANDEX_CROSSCHECK=0` in the shared `.env`. Verify a real authenticated `POST /routes`
-after restarting the service, in addition to `/health`.
+## Разделение кода и данных
 
-## FNS address dictionary
+- Код и venv выпускаются в версионированных каталогах релизов.
+- Конфигурация и секреты хранятся вне Git, отдельно от кода.
+- Данные, SQLite, история маршрутов, справочник, логи и резервные копии
+  не должны удаляться при обновлении релиза.
+- DEV использует отдельные service, порт, конфигурацию, данные и логи;
+  не копируйте реальные данные пользователей без разрешения.
+- Шаблоны `courier-router-web.service` и `courier-router-dictionary.service`
+  в этом каталоге — примеры для адаптации, не копия работающей конфигурации.
+  Замените REVIEWED_RELEASE и CONFIG_FILE на проверенные значения для
+  конкретного окружения. Не устанавливайте шаблоны без review.
 
-`courier-router-dictionary.service` and `.timer` check GAR releases daily at
-04:00 Europe/Moscow, build and validate a separate SQLite snapshot, and publish
-it atomically. Install these units only in the deployment that contains the
-dictionary code; a feature worktree needs its own paths. Bootstrap, inspection,
-rollback, cache rules and installation: [FNS_DICTIONARY.md](../docs/FNS_DICTIONARY.md).
+## Проверки перед обновлением
+
+1. Определить exact candidate SHA в GitHub и получить разрешение на deployment.
+2. Установить фактический код и зависимости текущего сервиса: эффективные
+   systemd unit/drop-in, PID, ExecStart, рабочий каталог, PYTHONPATH, реальные
+   пути импорта и venv. Не выводить секреты.
+3. Сверить файлы production с GitHub, учесть локальные патчи и данные.
+   При расхождении остановить deployment до разрешения.
+4. Проверить доступные ресурсы, миграции, резервные копии и способ отката
+   кода, окружения, конфигурации и при необходимости данных.
+5. Собрать отдельный релиз и проверить зависимости, тесты и smoke tests
+   вне production. Не выполнять GitHub Actions.
+
+Команды для read-only проверки (перед выводом пользователю исключить секреты):
+
+```bash
+systemctl show courier-router-web.service -p ActiveState -p MainPID -p WorkingDirectory -p ExecStart -p DropInPaths
+systemctl is-active courier-router-web.service
+```
+
+Полный вывод окружения и конфигурационные файлы не публиковать.
+`doctor`, `plan` и `user-add` способны менять данные.
+
+## Deployment и rollback
+
+Воспроизводимый автоматический deployment пока не подтверждён.
+Не использовать произвольный symlink или release label вместо проверки
+фактически загружаемого кода. Сохранить предыдущее рабочее окружение
+и конфигурацию; переключение выполнять только по согласованному плану.
+После разрешённого перезапуска проверить фактический SHA/отпечаток исходников,
+состояние сервиса, /health, логи, авторизацию, обезличенный smoke test
+построения маршрута и сохранность данных. Одного /health недостаточно.
+
+Rollback заранее согласовать: вернуть проверенные код, venv и эффективную
+конфигурацию, проверить совместимость данных, затем повторить проверки.
+Не восстанавливать данные поверх рабочего экземпляра без разрешения.
+Зафиксировать результат в Linear и актуализировать состояние окружений.
+
+## Справочник ФНС и диагностика
+
+Отдельный systemd timer обновляет справочник ГАР без перезапуска веб-сервиса.
+Подробности: [FNS_DICTIONARY.md](../docs/FNS_DICTIONARY.md).
+Логи и диагностика: [DIAGNOSTICS.md](../docs/DIAGNOSTICS.md).

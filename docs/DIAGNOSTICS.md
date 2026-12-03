@@ -19,8 +19,8 @@ sudo journalctl -u courier-router-web.service --since '2026-10-26 13:00:00' --no
 ```
 
 Если `rg` не установлен на сервере, используйте `sudo grep -F`.
-Поле `release` содержит установленную ревизию кода (задаётся при развёртывании
-через `COURIER_RELEASE`). Время JSON — UTC (`Z`); Москва = UTC+3. `journalctl` использует часовой пояс
+Поле `release` содержит метку релиза (задаётся при развёртывании
+через `COURIER_RELEASE`), но не доказывает фактически загруженный Git SHA. Время JSON — UTC (`Z`); Москва = UTC+3. `journalctl` использует часовой пояс
 сервера, его можно явно задать: `sudo env TZ=Europe/Moscow journalctl ...`.
 
 `run_id` связывает события попытки с каталогом маршрута. События содержат
@@ -60,12 +60,13 @@ RotatingFileHandler не координирует ротацию между пр
 
 ## Установка и откат
 
-Установите drop-in из `ops/courier-router-diagnostics.conf`, выполните
+После review эффективной конфигурации и явного разрешения на изменение
+production установите адаптированный drop-in из `ops/courier-router-diagnostics.conf`, выполните
 `sudo systemctl daemon-reload`, затем перезапустите **только**
 `courier-router-web.service`. systemd создаёт каталог с разрешённой записью
 даже при `ProtectSystem=strict`. Проверьте `logging.ready`, права файла и
 `curl --fail http://127.0.0.1:8100/health`.
 
-Код выпускается отдельным каталогом релиза и отдельным drop-in `PYTHONPATH`.
-Для отката удаляется только drop-in этого релиза, затем daemon-reload и
-перезапуск web. Старое `.venv` сохраняется. Логи лежат отдельно от релизов.
+Для rollback сначала проверить эффективные systemd overrides, venv и пути
+импорта. Вернуть согласованную предыдущую конфигурацию и релиз по процедуре
+из [ops/README.md](../ops/README.md). Логи лежат отдельно от релизов.

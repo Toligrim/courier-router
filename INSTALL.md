@@ -1,20 +1,25 @@
-# Установка на Raspberry Pi 5 / Ubuntu ARM64
+# Локальная установка и разработка
 
-Целевая машина:
-- Raspberry Pi 5, ARM64, 16 GB RAM
-- Ubuntu 25.10
-- Python 3.13
-- Docker уже установлен
+Рабочая машина используется для Git, разработки и изолированных проверок.
+Постоянные серверные окружения размещаются на VPS; см. [ops/README.md](ops/README.md).
+Требования Python и пакетов определяет `pyproject.toml`. Для PDF нужны Poppler
+и Tesseract с русским языком, для Яндекс Карт — Playwright Chromium.
+Docker нужен только для необязательного локального OSRM.
 
-OR-Tools 9.15.6755 имеет готовый wheel CPython 3.13 для Linux aarch64, поэтому
-эмуляция x86 не нужна.
+## 1. Получить исходники
 
-## 1. Распаковать проект
+Выберите новый рабочий каталог. Не перезаписывайте существующий checkout.
 
 ```bash
-unzip courier-router.zip
+git clone https://github.com/Toligrim/courier-router.git
 cd courier-router
+git remote -v
+git branch --show-current
+git rev-parse HEAD
+git status --short
 ```
+
+Перед работой сверьте ветку и полный SHA с GitHub.
 
 ## 2. Создать виртуальное окружение
 
@@ -34,7 +39,7 @@ python -c "import platform; print(platform.machine())"
 python -c "from ortools.constraint_solver import pywrapcp; print('OR-Tools OK')"
 ```
 
-Ожидается `aarch64` и `OR-Tools OK`.
+Архитектура должна соответствовать рабочей машине; ожидается `OR-Tools OK`.
 
 ## 3. Настроить секреты
 
@@ -60,7 +65,7 @@ nano .env
 courier-route doctor
 ```
 
-Команда сама создаст SQLite-файл и таблицы.
+Команда сама создаст SQLite-файл и таблицы. Запускайте только в изолированном локальном окружении; не используйте production-конфигурацию или данные.
 
 ## 5. Проверить фиксированный depot
 
@@ -177,11 +182,11 @@ LLM вызывается только если основной геокодер
 pytest -q
 ```
 
-## 12. systemd не нужен для CLI
+## 12. Веб-интерфейс
 
-Это пакетный инструмент: водитель/оператор запускает его по необходимости.
-Если позднее появится HTTP API или Telegram-бот, их лучше добавить отдельным
-процессом, не смешивая с ядром маршрутизации.
+Для локального запуска см. [WEB_DEPLOYMENT.md](WEB_DEPLOYMENT.md). Постоянный
+веб-сервис и его обновления описаны в [ops/README.md](ops/README.md).
+Не устанавливайте серверные systemd-службы на рабочую машину.
 
 ## Важные ограничения
 

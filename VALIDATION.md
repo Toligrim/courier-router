@@ -1,24 +1,14 @@
-# Validation status before handoff
+# Проверка перед передачей результата
 
-Дата подготовки: 2026-09-07.
+В изолированном локальном или DEV-окружении:
 
-Проверено в среде сборки:
-- `python3 -m compileall` для `src/`, `scripts/`, `tests/` — OK.
-- AST parsing всех Python-модулей — OK.
-- Независимые от OR-Tools тесты parsing/render — 4 passed.
-- OR-Tools 9.15.6755 отдельно проверен по PyPI: существует CPython 3.13
-  manylinux aarch64 wheel.
-- OSRM 26.8.0-debian проверен по GitHub Container Registry: опубликован linux/arm64.
+1. Проверить repo, branch, exact HEAD SHA и состояние рабочего дерева.
+2. Установить зависимости согласно [INSTALL.md](INSTALL.md).
+3. Запустить `pytest -q`; отдельно указать пропущенные проверки.
+4. При необходимости выполнить smoke test на синтетических данных,
+   с отдельной конфигурацией и разрешёнными API.
+5. Для серверных изменений проверить процедуры из [ops/README.md](ops/README.md).
 
-Что не удалось выполнить внутри среды сборки:
-- Полный `pip install -e '.[dev]'`: runtime, в котором собирался ZIP, не имеет
-  исходящего доступа к PyPI.
-- Поэтому `tests/test_optimizer.py` здесь не исполнялся: OR-Tools не был
-  предустановлен.
-- Live вызовы DaData/ORS/OpenAI/Anthropic также не выполнялись.
-
-Это не скрывается: агент на целевой Raspberry обязан выполнить полный install,
-`pytest -q`, `courier-route doctor` и smoke-run согласно AGENT_DEPLOYMENT_PROMPT.md.
-
-При любом несовпадении API в optional LLM-адаптере сначала сохранить базовый
-DaData + ORS/OSRM + OR-Tools pipeline рабочим; LLM выключен по умолчанию.
+Не запускать команды, меняющие данные, в read-only production-аудите.
+Не считать исторические результаты тестов подтверждением текущего SHA.
+Результаты, даты, окружение и ограничения фиксировать в PR и Linear.
