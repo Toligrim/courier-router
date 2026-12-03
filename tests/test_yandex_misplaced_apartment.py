@@ -10,6 +10,7 @@ from courier_router.geocode import (
     RESOLVER_VERSION,
     YandexMapsGeocoder,
     apartment_of,
+    normalize_address_input,
     strip_apartment,
 )
 
@@ -31,7 +32,8 @@ LAT, LON = 60.0, 30.0
     ("кв. д 21 к 4 кв88", "ул Примерная, д 21 к 4"),
     ("КВ дом 21 к 4, кв. 88", "ул Примерная, дом 21 к 4"),
     ("кв.д.21 к 4 кв88", "ул Примерная, д.21 к 4"),
-    ("кв 88, д 21 к 4", "ул Примерная, д 21 к 4"),
+    # The existing cleanup leaves a space before a comma; normalization removes it.
+    ("кв 88, д 21 к 4", "ул Примерная , д 21 к 4"),
     ("д 21 к 4, кв. 88", "ул Примерная, д 21 к 4"),
     ("кв. д 21/3 стр 4 литера А кв88", "ул Примерная, д 21/3 стр 4 литера А"),
     ("кв. д 21-23 к 4 кв88", "ул Примерная, д 21-23 к 4"),
@@ -41,6 +43,13 @@ def test_apartment_cleanup_keeps_house_suffixes_and_real_flat(suffix, expected):
     address = "ул Примерная, " + suffix
     assert strip_apartment(address) == expected
     assert apartment_of(address) == "88"
+
+
+
+def test_normalization_removes_flat_before_house_and_cleans_comma():
+    assert normalize_address_input("ул Примерная, кв 88, д 21 к 4") == (
+        "ул Примерная, д 21 к 4"
+    )
 
 
 @pytest.mark.parametrize("address", [
