@@ -11,7 +11,7 @@ from .address_dictionary import NORMALIZER_VERSION, Normalization, street_confli
 from .errors import GeocodingError
 from .diagnostics import log_event
 
-RESOLVER_VERSION = 6
+RESOLVER_VERSION = 7
 
 QC_CONF = {
     0: ("exact", 0.99),
@@ -62,7 +62,11 @@ def apartment_of(address: str) -> str:
 def strip_apartment(address: str) -> str:
     """Убрать квартиру/офис из строки перед геокодированием: на поиск дома она не
     влияет, но регулярно ломает разбор номера дома («д.27 в 93», «д 23кв 33»)."""
-    text = _APARTMENT_RE.sub(" ", address or "")
+    # Some sheets contain a misplaced label: «кв. д 14 к 2 кв77».
+    # Remove only that label before an explicit numeric house, keeping the
+    # house/block and leaving the real apartment for the usual cleanup below.
+    text = re.sub(r"(?<!\w)кв\.?\s*(?=(?:дом|д)\.?\s*№?\s*\d)", "", address or "", flags=re.I)
+    text = _APARTMENT_RE.sub(" ", text)
     text = _TRAILING_FLAT_RE.sub(r"\1", text)
     text = re.sub(r"\s*[,;]\s*[,;]+", ", ", text)
     return re.sub(r"\s{2,}", " ", text).strip(" ,;")
