@@ -1,11 +1,13 @@
-# Эксплуатация Courier Router на VPS
+# Эксплуатация Courier Router: production и DEV
 
 ## Архитектура размещения
 
-Клиент → HTTPS → серверный reverse proxy → FastAPI/Uvicorn на loopback.
-Production работает под systemd, за nginx. Рабочая машина предназначена
-для разработки, Git и локальных проверок. DEV — отдельное серверное
-окружение, планируется на VPS; готовность проверяется отдельно.
+Production: клиент → HTTPS → nginx на VPS → FastAPI/Uvicorn на loopback.
+Production работает под systemd. Рабочий checkout используется для Git и тестов.
+DEV: клиент → HTTPS → Cloudflare Access → выделенный Cloudflare Tunnel →
+FastAPI/Uvicorn на loopback Raspberry Pi 5. DEV планируется как отдельный сервис,
+не как запуск из рабочего checkout. Развёртывание пока не подтверждено.
+Подробный [план DEV](../docs/DEV_DEPLOYMENT.md).
 
 Точные параметры окружений и ограничения: [DEPLOYMENT_STATE.md](../docs/DEPLOYMENT_STATE.md).
 Не меняйте публичные listeners, TLS и общую сетевую конфигурацию без согласования.
@@ -21,7 +23,8 @@ Production работает под systemd, за nginx. Рабочая маши�
 - Шаблоны `courier-router-web.service` и `courier-router-dictionary.service`
   в этом каталоге — примеры для адаптации, не копия работающей конфигурации.
   Замените REVIEWED_RELEASE и CONFIG_FILE на проверенные значения для
-  конкретного окружения. Не устанавливайте шаблоны без review.
+  конкретного окружения. Для DEV также замените service/user/paths/port,
+  обеспечьте изоляцию и ограничения ресурсов. Не устанавливайте шаблоны без review.
 
 ## Проверки перед обновлением
 
