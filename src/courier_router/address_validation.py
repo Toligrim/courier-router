@@ -100,6 +100,10 @@ def _house_insertion(raw: str) -> int | None:
 
 
 def _provider_parts(raw: str, field: str) -> AddressComponents:
+    if len(raw) > 1024:
+        # Never verify a silently truncated provider field.
+        return replace(parse_address(""), original=raw,
+                       unresolved=(Evidence("provider", field, None, None, "provider_field_too_long"),))
     pos = _house_insertion(raw) if field == "title" else None
     transformed = raw if pos is None else raw[:pos] + "д " + raw[pos:]
     parts = parse_address(transformed)
@@ -215,9 +219,9 @@ def parse_candidate(card: ProviderCard) -> CandidateAddress:
               for key in _FIELDS}
     # A parser-derived federal-city default is not an explicit inner locality.
     # An explicit inner city can coexist with the federal region, not override it.
-    if _federal_default(title) and subtitle.settlement.state == "known":
+    if _federal_default(title) and not _federal_default(subtitle) and subtitle.settlement.state == "known":
         merged["settlement"] = subtitle.settlement
-    if _federal_default(subtitle) and title.settlement.state == "known":
+    if _federal_default(subtitle) and not _federal_default(title) and title.settlement.state == "known":
         merged["settlement"] = title.settlement
     parts = replace(title, **merged, original=card.title + "\n" + card.subtitle,
                     areas=_merge_areas(title.areas, subtitle.areas),
@@ -256,6 +260,9 @@ def _relation(a: Component, b: Component, field: str, *, required=False) -> Rela
             return "not_applicable" if not required else "missing_request"
         if a.state == "known" or b.state == "known":
             return "conflict"
+        return "missing_candidate" if a.state == "absent" else "missing_request"
+    if any(c.state == "known" and c.confidence not in ("explicit", "supported") for c in (a, b)):
+        return "ambiguous"
     if a.state != "known" or a.value is None:
         return "missing_request" if required or b.state == "known" else "not_applicable"
     if b.state != "known" or b.value is None:
