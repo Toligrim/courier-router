@@ -137,6 +137,20 @@ def _safe_name(value: str) -> bool:
                               value, re.I))
 
 
+def _mixed_admin_name(value: str) -> bool:
+    """A second explicit geographic role makes an admin-name boundary unsafe."""
+    return bool(
+        _STREET.search(value)
+        or _PLACE.fullmatch(value)
+        or _INLINE_PLACE.search(value)
+        or re.search(r"(?<!\w)(?:спб|санкт\s*[-–—]\s*петербург)(?!\w)", value, re.I)
+        or re.search(
+            r"(?<!\w)(?:обл(?:асть)?|край|республика|автономный округ|"
+            r"автономная область|р-н|район)(?!\w)", value, re.I
+        )
+    )
+
+
 def _known(value, evidence, confidence: Confidence = "explicit") -> Component:
     return Component(value, "known", confidence, (evidence,))
 
@@ -203,9 +217,13 @@ def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
                 start, end, "region_alias")
             return
         prefix_republic = re.fullmatch(r"республика\s+(.+)", raw, re.I)
-        if prefix_republic and _safe_name(prefix_republic[1]):
-            put("region", NamedPlace("republic", "республика " + normalize_name(prefix_republic[1])),
-                start, end, "region_prefix")
+        if prefix_republic:
+            name = prefix_republic[1]
+            if _safe_name(name) and not _mixed_admin_name(name):
+                put("region", NamedPlace("republic", "республика " + normalize_name(name)),
+                    start, end, "region_prefix")
+            else:
+                unknown(start, end, "unresolved_geography_boundary")
             return
         match = _REGION.fullmatch(raw)
         if match:
@@ -213,6 +231,9 @@ def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
             kind = {"обл": "oblast", "область": "oblast", "край": "krai",
                     "республика": "republic", "автономный округ": "autonomous_okrug",
                     "автономная область": "autonomous_oblast"}[normalize_name(marker)]
+            if _mixed_admin_name(name):
+                unknown(start, end, "unresolved_geography_boundary")
+                return
             if _safe_name(name):
                 suffix = "область" if kind == "oblast" else normalize_name(marker)
                 put("region", NamedPlace(kind, normalize_name(name) + " " + suffix),
@@ -222,7 +243,10 @@ def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
             return
         match = _DISTRICT.fullmatch(raw)
         if match:
-            named("district_admin", "admin_district", match[1], start, end, "admin_district")
+            if _mixed_admin_name(match[1]):
+                unknown(start, end, "unresolved_geography_boundary")
+            else:
+                named("district_admin", "admin_district", match[1], start, end, "admin_district")
             return
         match = _PLACE.fullmatch(raw)
         if match and _STREET.search(match[2]):
