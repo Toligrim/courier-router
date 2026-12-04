@@ -1,0 +1,396 @@
+# COD-98 — контракт структурированного адреса V2
+
+Статус: спецификация версии 1, не реализация. База анализа:
+`c63f399cb4da36ddede79449b1c3077091904979` (integration/v2).
+Задача [COD-98](https://linear.app/codexteam/issue/COD-98/021-specifikaciya-edinogo-strukturirovannogo-adresa).
+Рабочий диапазон маршрута 6/10/15 остановок по COD-97; модель адреса от
+размера маршрута не зависит. В COD-98 нет изменений runtime, БД или provider
+API. Все примеры искусственные, не реальные маршрутные листы.
+
+## 1. Почему нужна единая модель
+
+В текущем V1 несколько источников интерпретации одного адреса:
+[geocode.py](../src/courier_router/geocode.py) (нормализация, номер дома,
+проверки Yandex/DaData), [yandex_maps.py](../src/courier_router/yandex_maps.py)
+(токены, locality, извлечение и ranking), [address_dictionary.py](../src/courier_router/address_dictionary.py)
+(собственный street_part, street_key, GAR contexts). [parsing.py](../src/courier_router/parsing.py)
+создаёт Stop.address_raw и Stop.district из таблицы; district — зона курьера.
+[storage.py](../src/courier_router/storage.py) использует строковый legacy key
+из district + address, нижний регистр, ё→е, collapse whitespace. GeoPoint
+и Stop описаны в [domain.py](../src/courier_router/domain.py).
+Текущий Yandex resolver_version=7, GAR normalizer_version=3. Это исторические
+значения базы, не инструкция использовать их в новом коде.
+
+Проблемы: split/token heuristics теряют часть контекста и числовые имена,
+отсутствие слова бывает признано конфликтом, а явный конфликт региона —
+неполнотой; зона может попасть в поисковый запрос. COD-95/97 измерили четыре
+расхождения из 31 адресного случая: micro-omitted, territory-conflict,
+numbered-settlement-conflict, wrong-region. См. [корпус](REGRESSION_CORPUS.md)
+и [baseline](QUALITY_BASELINE.md). В V2 один тип компонентов используется
+парсером, словарём, кандидатами, валидацией и cache, без повторного
+угадывания адреса из плоской строки на каждом этапе.
+
+## 2. Типы данных (нормативная модель, Python-подобные сигнатуры)
+
+Это интерфейс для реализации COD-99+, а не готовый модуль. Имена полей
+стабильны в пределах version=1; сериализация JSON использует строки enum,
+null для отсутствующего value, массивы для последовательностей.
+Поля original и evidence остаются приватными.
+
+```python
+Source = Literal["input", "gar", "provider", "manual", "legacy", "context"]
+State = Literal["known", "missing", "ambiguous", "conflict", "absent"]
+Confidence = Literal["explicit", "supported", "uncertain", "none"]
+
+@dataclass(frozen=True)
+class Evidence:
+    source: Source
+    ref: str | None           # internal GAR/provider ID, snapshot or rule ID
+    span: tuple[int, int] | None  # [start, end), offsets in original text
+    raw: str | None          # private source fragment
+    rule: str | None         # stable rule identifier
+
+@dataclass(frozen=True)
+class Component[T]:
+    value: T | None
+    state: State
+    confidence: Confidence
+    evidence: tuple[Evidence, ...]
+    alternatives: tuple[T, ...] = ()
+
+@dataclass(frozen=True)
+class NamedPlace:
+    kind: str | None         # city, village, settlement, urban_settlement, ...
+    name: str                # normalized comparison value, not display text
+
+@dataclass(frozen=True)
+class AddressComponents:
+    schema_version: int
+    original: str
+    region: Component[NamedPlace]
+    district_admin: Component[NamedPlace]
+    settlement: Component[NamedPlace]
+    parent_localities: tuple[Component[NamedPlace], ...]
+    areas: tuple[Component[NamedPlace], ...]  # microdistrict, territory, snt, ...
+    street: Component[NamedPlace]
+    house: Component[str]
+    block: Component[str]
+    building: Component[str]  # строение
+    litera: Component[str]
+    flat: Component[str]      # кв/офис/помещение; flat_kind separately
+    flat_kind: str | None
+    entrance: Component[str]
+    floor: Component[str]
+    delivery_notes: tuple[str, ...]
+    courier_zone: str
+    unresolved: tuple[Evidence, ...]
+    reason_codes: tuple[str, ...]
+```
+
+- original = неизменный Stop.address_raw, посимвольно после существующего
+  импорта (не обещаем byte-for-byte исходного PDF/OCR/XLSX cell до импорта).
+  Не менять raw при нормализации, выборе кандидата или кешировании. Поля
+  телефона, номера заказа, оплаты, окна, access/comment остаются в Stop.
+  Отображение сохраняет исходные данные для курьера.
+- known: значение установлено в данном источнике; explicit означает
+  написано, supported — подтверждено конкретным правилом/авторитетным
+  контекстом, uncertain — предположение с evidence, не разрешение маршрута.
+  Уверенность не вероятность и не provider score. Даже explicit в карточке
+  не доказывает правильность карточки.
+- missing: компонент не предоставлен/не распознан, value=null.
+  absent: отсутствие компонента доказано источником с полным охватом
+  (например проверенная идентичность здания без корпуса). Пропуск поля
+  в поисковом сниппете, title или subtitle НЕ absent. Для missing/absent
+  confidence=none/supported соответственно; absent требует evidence.
+- ambiguous/conflict: value=null, альтернативы/исходные evidence не теряются.
+  Одинаковые повторные компоненты объединяются, разные значения одного
+  уровня не перезаписываются последним. unknown/неизвестное значение
+  представлено missing + unresolved либо ambiguous; это не wildcard.
+- Evidence span относится к original соответствующего источника; ссылки
+  GAR/provider без offset допустимы только при явном provenance. Порядок
+  evidence детерминирован; оригинальная подстрока не вычисляется из
+  уже нормализованного текста. Для карточки original — её собственная
+  строка (поля title/subtitle с сохранённой границей), не копия запроса.
+- region — субъект, не произвольное слово «район»; district_admin —
+  явно административный район, а courier_zone — неизменное поле district.
+  settlement хранит тип+имя, parent_localities сохраняет явную вложенную
+  географию в порядке от общего к частному. СПб как город федерального
+  значения — отдельный субъект, не Ленинградская область; если указан
+  вложенный населённый пункт, не заменить его на СПб. Для явного
+  Санкт-Петербурга без вложенного поселения допустимы region и settlement
+  с общей evidence; это специальное правило, не общее угадывание региона.
+- areas — упорядоченная цепочка явно указанных мкр/территорий/СНТ и других
+  локальных объектов. Сохранять различия kind и name, не сводить к одному
+  множеству слов. Территория/СНТ может быть основным адресным контекстом
+  без улицы; тогда не придумывать улицу. Без доказанной идентичности
+  здания такой адрес не получает автоматический verified или building key.
+- house, block, building, litera — разные строки, не числа. Слитная
+  буква дома (12а) остаётся частью house, явное «литера А» — отдельное
+  поле. Не считать их автоматически равными; сопоставить только по
+  доказанной адресной идентичности. Номер «12/3» не разбирать как корпус;
+  «12-14» не превращать в 12, 14 или интервал выбора.
+- flat/entrance/floor и delivery_notes — детали доставки, не здания.
+  flat_kind сохраняет apartment/office/premise; ничего не отправлять
+  провайдеру и не использовать для building identity. Если несколько
+  помещений указаны неоднозначно — сохранить alternatives/unresolved.
+  Не терять номера в примечаниях, не считать их номерами дома.
+
+## 3. Синтаксис и нормализация
+
+Работаем с копией original, сохраняем spans до преобразований.
+Unicode NFC (не бесконтрольный NFKC); trim/collapse whitespace и NBSP в
+comparison/render copy; регистр и ё→е только в сравнении названий, не в
+original. Замена ё/е сама по себе не доказательство уникальности:
+при коллизии разных известных объектов неоднозначность сохраняется.
+Нормализовать типографский дефис/тире внутри явно распознанного составного
+номера (12–14 → 12-14); не удалять дефисы из всех имён. Не транслитерировать,
+не смешивать латинские/кириллические похожие буквы, не удалять leading
+zeros без доказанной эквивалентности. Unicode confusables, OCR исправления
+требуют отдельного правила/evidence, неизвестные оставлять unresolved.
+
+Разбор по ролям и границам, а не только по позиции или наличию цифр:
+явные маркеры и составные номера, затем безопасно отделённые части,
+затем ограниченные контекстные правила. Запятые/точки с запятой обычно
+границы, но примечания могут их содержать. Никакого глобального удаления
+токенов. «д» перед числовым номером — дом, перед именем в locality
+контексте — деревня; если оба разбора возможны, ambiguous. «пл» — площадь
+только в контексте улицы; после «литера» это значение литеры. «к» и «стр»
+в компактном номере — отдельные роли только при полной грамматике.
+Словарь синонимов должен быть ограниченным и версионированным:
+
+| Роль | Примеры допустимых форм | Ограничение |
+|---|---|---|
+| Region | СПб, Санкт - Петербург; ЛО, Ленинградская обл | ЛО — целое слово; не префикс Ломоносова |
+| Settlement | г/город, пос/посёлок, дер/деревня, с/село, пгт | сохранять тип и все части имени |
+| Area | мкр/микрорайон, тер/территория, СНТ | разные типы не взаимозаменяемы |
+| Street | ул/улица, пр-кт/пр-т/проспект, пер/переулок, пл/площадь, ш/шоссе, лн/линия | только улица, не литера или примечание |
+| Building | д/дом, к/корп/корпус, стр/строение, лит/литера | не считать разные роли эквивалентными |
+| Delivery | кв/квартира, оф/офис, пом/помещение, подъезд, этаж | исключаются из building query |
+
+Сохранять числовые, порядковые и защищённые различители: 7-й/8-й посёлок,
+15-я/16-я линия, Большая/Малая, Верхняя/Нижняя. Нормализация окончания
+порядкового числа только в узком явно распознанном контексте и с
+сохранением самого числа. Поддержать prefix/suffix street marker, город
+до/после улицы и после дома. Не искать locality только до первого
+цифрового токена. При отсутствии разделителя допускается разбор только
+если есть единственная безопасная сегментация; bare house number —
+только однозначный остаток после улицы в контексте; «7-й Учебный 12»
+без маркеров/границ не гарантирует это.
+
+Компактное «д12к2» → house=12, block=2; «д 12 стр 1 литера А» →
+house=12, building=1, litera=а. «кв. д 12 к 2 кв 8» — только
+misplaced label перед явным домом, сохранить его в original и reason,
+последняя кв=8. Не удалять настоящую квартиру до дома: «кв 8, д 12».
+Неразобранные остатки не исчезают; неизвестный возможный адресный
+компонент блокирует автоматическую building identity. Отдельно
+распознанные служебные детали доставки не отправляются в поиск.
+Если остаток может содержать персональные данные — не передавать его
+провайдеру; адрес считается неполным для проверки. Никаких LLM догадок,
+исправлений чисел/букв, замены населённого пункта или расширения
+«почти совпадающего» адреса без отдельного проверяемого правила.
+
+Нормализация идемпотентна: повторно применённые правила к тому же
+структурированному значению не меняют значения, evidence не дублируется.
+Для безопасно распознанных частей parse(render_query(parts)) сохраняет
+geographic projection; не требовать round-trip original через query
+(квартира, notes, provenance намеренно исключены). Детерминированный
+порядок query: region, parent_localities/district_admin, settlement,
+areas, street, house, block, building, litera, без повторения субъекта
+и одноимённого федерального города. Это поисковая строка, не ключ.
+
+## 4. Интерфейсы и границы задач
+
+```python
+parse_address(original: str, courier_zone: str = "") -> AddressComponents
+enrich_address(parts: AddressComponents, snapshot: GarSnapshot) -> Enrichment
+build_queries(parts: AddressComponents, enrichment: Enrichment) -> tuple[SearchQuery, ...]
+parse_candidate(card: ProviderCard) -> CandidateAddress
+compare_address(request: AddressComponents, candidate: CandidateAddress,
+                enrichment: Enrichment) -> ValidationResult
+decide_route(result: ValidationResult, policy: RoutePolicy,
+             confirmation: Confirmation | None) -> RouteDecision
+building_key(result: ValidationResult, versions: Versions) -> BuildingKey | None
+```
+
+1. COD-99: pure parser, без сети, БД, Config или изменения Stop; рядом с
+   legacy, сравнение offline. Parsed input не означает подтверждённое здание.
+   Возвращать частичный результат при неоднозначности. Рендер поисковой
+   строки отделён от разбора. Не вводить новое поведение production в COD-98.
+2. COD-100: GarSnapshot на маршрут, read-only версия, Enrichment содержит
+   original parsed, candidate corrections/evidence, effective geographic
+   components и dictionary_version. GAR streets.object_id — ID улицы,
+   не здания. Уточнять контекст только при доказанной единственности,
+   сохранять неизвестные мкр/тер, проверять совпадение региона и locality.
+   Коррекция опечатки только узкая/уникальная, с защищёнными признаками и
+   evidence; существующий known-typo case не ослаблять. Новые названия
+   объектов/aliases словаря — версионированные правила, не эвристика
+   подмены explicit conflict. Без словаря не угадывать отсутствующий
+   регион/город по первой карточке. Полный импорт зданий — отдельное решение.
+3. COD-102: SearchQuery содержит безопасную строку, тип варианта (основной/
+   fallback), evidence исключённого дополнительного контекста и версии.
+   Не использовать courier_zone как административный компонент; в будущей
+   миграции можно использовать отдельно согласованный поисковый hint,
+   но не для доказательства совпадения. Fallback допускается лишь для
+   дополнительного мкр/тер при сохранении обязательной географии,
+   street и полного building number. Никогда не терять исходное условие
+   в compare_address. Не удалять СНТ/территорию, если это основной
+   адресный контекст. Bounded top-K и retry budget согласовать в COD-102.
+   ProviderCard хранит сырые title/subtitle, structured fields (если есть),
+   тип объекта, координаты, provider_ref. Не додумывать отсутствующие
+   поля из request. Парсить обе части с provenance; конфликт между ними
+   не скрывать. Координата организации/улицы не доказательство дома.
+4. COD-101: ValidationResult содержит per-component relation
+   (match, missing_request, missing_candidate, conflict, ambiguous,
+   not_applicable), evidence, status, reason_codes, score/rank только
+   как вспомогательные признаки. Сравнение имен по роли/иерархии, а не
+   bag-of-words. Неполный кандидат нельзя автоматически подтвердить
+   по высокому score. COD-96 safe diagnostics: публикуем только
+   согласованные enum/reason codes/versions и source_row; не логируем
+   original, candidate text, spans raw, координаты/примечания/ключи.
+   Новые reason codes добавлять в allowlist и JSON Schema вместе с тестами
+   в соответствующих задачах. Не ломать существующую схему молча.
+5. COD-103/106/108: RouteDecision отдельна от ValidationResult. Текстовое
+   verified не равно разрешённой координате. Gate для всех источников,
+   включая depot/config, cache, alias и manual. Review требует явного
+   разрешённого действия согласно новой политике; один общий override не
+   превращает конфликт в verified. Подтверждение относится к конкретной
+   строке, кандидату/координате и версии решения; отменяется при изменении
+   адреса, кандидата или географического контекста. Не отправлять в ORS
+   неразрешённые критичные точки. Сбор всех проблем и черновик — COD-106.
+   Не изменяем смысл текущих флагов в этой спецификации.
+6. COD-109: cache интерфейс ниже. Не переиспользовать сырой provider
+   response как validated building. Версии включают parser/schema,
+   normalizer/dictionary, resolver, extractor/provider и policy.
+   Exact policy/version changes требуют revalidation, не автоматический hit.
+
+## 5. Decision table (семантика адреса отдельно от допуска)
+
+Приоритет: technical error / отсутствие результата отдельно от
+сравнения; затем конфликт → неоднозначность → неполнота → совпадение.
+Указанная география/компоненты проверяются независимо. Отсутствие
+обязательного компонента в request или candidate не означает match.
+Если регион/город отсутствует в тексте, допустимо независимое,
+однозначное авторитетное доказательство (GAR иерархия, явный context);
+копирование поля из запроса в карточку таким доказательством не является.
+Не считать регион по координатам или курьерской зоне подтверждённым.
+
+| Условие | Address verdict | Действие новой политики |
+|---|---|---|
+| Регион, населённый пункт, улица, полный номер здания и явно заданные дополнительные части совпали, дом доказан, неоднозначности нет | verified | Допустить только при валидных координатах и region guard |
+| Указанный мкр/тер отсутствует в карточке, основные компоненты совпали | review (missing_candidate) | Требуется подтверждение; не считать конфликтом |
+| Явно другой мкр/тер/СНТ, регион, район, город, улица/тип, номер, корпус/строение/литера | rejected (conflict) | Блокировать кандидата независимо от общей галочки |
+| Отсутствует указанный корпус/строение/литера; карточка не доказывает его отсутствие | review (missing_candidate) | Не автоматически verified и не общий building key |
+| В запросе корпус не указан, у кандидата явно есть корпус, идентичность не доказана | review/ambiguous (missing_request) | Выбор/уточнение, не дом по умолчанию |
+| «12/3» vs «12/4», «12-14» vs «12», «12а» vs «12б» | rejected (conflict) | Разные полные номера, не совпадение префикса |
+| «12» vs «12а» или «12/3», краткий номер явно записан как номер дома, а не доказанная неполная карточка | rejected при явных разных полных номерах; иначе review | Никогда не автоматически verified; для неполноты нужно evidence, не просто общий префикс |
+| Отсутствует критичная география/house или объект street/organization | review/ambiguous | Уточнить/выбрать; не отправлять в ORS до допустимого решения |
+| Два одинаково правдоподобных здания или противоречивые поля источника | ambiguous / rejected при явном конфликте | Не выбирать первый; уточнение или другой кандидат |
+| Корректный адрес, но NaN/Inf, за пределами допустимых координат или региона | verdict адреса сохраняется | blocked_invalid_coordinates / blocked_outside |
+| Поиск успешно завершился без результата | not_found | Не маршрут, короткая negative cache политика COD-109 |
+| Timeout/HTTP/network/blocked/extraction | technical_error | Не not_found, не negative cache hit; ограниченное восстановление |
+
+Для missing/mismatch использовать отдельные reason codes по компонентам;
+отсутствие explicit field нельзя классифицировать как explicit conflict.
+Если вход сам противоречив, не лечить его выбором удобной карточки.
+Исключение для COD-95 range-partial: полный составной номер 12-14 и
+полный номер 12 — явное различие, не «корпус не показан».
+
+Совместимость: COD-95 использует legacy status strong_mismatch для
+rejected/conflict; out-of-area остаётся текстовый verified +
+blocked_outside; review — необходимость проверки, а не разрешение
+обойти guard. Для COD-101 адаптер сохраняет старые ожидаемые статусы
+и смысл route_outcome (accepted/review/blocked_mismatch/blocked_outside)
+пока COD-103 согласованно меняет policy и тесты. Не изменять fixture
+expected или strict XFAIL ради прохождения. В COD-98 контракт не
+выполняет ни одной из новых проверок.
+
+## 6. Идентичность здания и ключи (спецификация COD-109)
+
+Канонический ключ только для **доказанного однозначного здания**, не
+просто синтаксически разобранного адреса. Достаточное доказательство:
+проверенный уникальный актуальный GAR building ID (не ID улицы), с
+совместимой географией и подтверждённым объектом; либо validated tuple
+(region, полная административная/locality/area иерархия, street type/name,
+полный house, block, building, litera) с доказанной уникальностью в
+контексте. В tuple отсутствующий элемент, который может отличать здания,
+должен иметь state=absent с доказательством либо not_applicable по
+доказанному типу адреса. Обычный missing не равен absent. Если словарь
+не даёт доказательства уникальности, не создавать общий tuple key даже
+для красивого «город, улица, дом». Не утверждать, что все V1 verified
+результаты уже дают такое доказательство.
+
+Representation: versioned structured serialization (например JSON array
+с фиксированным порядком и типами), а не конкатенация через пробелы;
+typed namespace gar-building / validated-tuple. Идентификатор GAR с
+namespace и актуальностью, tuple включает kind + normalized name либо
+согласованный ID каждого различающего уровня; unknown/ambiguous не
+сериализуются как пустая строка. Хеширование допустимо как индекс, но
+не подменяет сравнение структур и не является обезличиванием.
+Проверить коллизии ё/е, регистра, типов и вложенных контекстов.
+Версии в namespace/metadata validation, изменение версии требует
+проверки совместимости и revalidation; правила TTL/миграции в COD-109.
+
+Только после доказанной identity исключаются квартира, офис, подъезд,
+этаж, notes, courier_zone. Один дом/разные квартиры или зоны может
+переиспользовать validated result, но не чужое пользовательское
+подтверждение. Разные корпуса/строения/литеры/города никогда не
+объединяются по совпадающим первым словам/числам. При отсутствии
+canonical key — conservative exact-request identity: структурированная
+пара original + courier_zone, search context, provider, versions;
+без lossy удаления компонентов/квартир/зоны, отдельный namespace.
+Raw lookup cache — по точному безопасному query и provider/context/
+extractor version; его hit не подтверждает здание.
+User aliases/confirmations изолировать по владельцу и exact target,
+глобальные закрепления только отдельным согласованным правилом.
+Не превращать manual/alias/review в verified или общий cache для других.
+
+Legacy: Stop.address_raw/district, GeoPoint.normalized_address,
+raw._resolver и отчёты остаются совместимыми; адаптеры не должны
+переписывать отображаемый адрес. V1 Storage.key (включает зону и ё/е)
+сохраняется для чтения/точечного удаления старых записей, не считать его
+безколлизионным или новым canonical key. Не удалять/переключать
+существующие cache и aliases, не объединять старые записи массово.
+Additive migration + rollback в COD-109/116; unresolved исходный alias
+COD-121 не угадывать, сохранять данные. До миграции старый код работает
+как есть. Для DaData/Nominatim — адаптер typed fields, не снижать
+политику из-за неполноты другой схемы; реализация и включение отдельно.
+
+## 7. Тест-контракты и порядок внедрения
+
+[Машиночитаемые vectors](../tests/fixtures/cod98_address_contract.json)
+содержат дополнительные синтетические parser/identity/decision cases.
+Это ожидаемые результаты будущих тестов, не измерения и не PASS.
+Модель полей и формат vectors:
+- parser_cases: input, courier_zone, expected_known (плоские paths
+  полей типа settlement.name или areas.0.kind), expected_states,
+  required_unresolved, query_excludes, required_reasons; отсутствующие
+  assertions не означают разрешение угадывать. known values — normalized
+  comparison values, lowercase/ё→е; original всегда равен input.
+- identity_cases: pair parser IDs либо самосодержащиеся адреса,
+  evidence condition, expected relation same/distinct/unavailable.
+  same/distinct при доказанной identity означает сравнение canonical
+  keys; unavailable означает хотя бы одна сторона не имеет права на
+  canonical key. Не моделировать proof строкой «verified» без evidence
+  в runtime; тест создаёт искусственные проверенные identities.
+- decision_cases: conditions/evidence и expected_verdict/route_gate;
+  таблица задаёт обязательные проверки после COD-101/103.
+- legacy_cases: ID всех 31 существующих COD-95 vectors, ожидаемый контракт
+  берётся из исходного JSON, не дублируется. Каждый случай должен
+  сохраниться в проверках migration; четыре известных strict XFAIL
+  исправляются соответствующими задачами.
+
+Обязательные свойства: отсутствие мутации original/Stop и порядка/числа
+заказов, deterministic parse, idempotent normalization, query не содержит
+delivery fields, неизвестное не подменяется догадкой, разные protected
+names/building modifiers не коллапсируют, missing не conflict, explicit
+conflict не ослабляется, version-aware cache, отсутствие сети в unit tests.
+Использовать только искусственные inputs/evidence. Сначала COD-99
+реализует parser и tests, затем COD-100 GAR, COD-101 comparison,
+COD-102 candidate selection, COD-103 policy; интеграция поэтапно,
+не одним глобальным переписыванием. COD-109 — ключи/миграция,
+COD-115 — quality/performance gates. Не считать существующие 17
+исключённых legacy OCR tests пройденными; восстановить в COD-113.
+
+В COD-98 приёмка — наличие непротиворечивой спецификации, decision table,
+проверка ссылок/структуры fixtures и согласование интерфейса для COD-99.
+Runtime tests/parser/validation/key implementation не входят в задачу.

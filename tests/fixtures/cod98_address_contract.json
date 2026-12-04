@@ -1,0 +1,684 @@
+{
+  "schema_version": 1,
+  "status": "future_contract_not_measured",
+  "normalization": "known comparison strings lowercase with scoped ё/е; original unchanged",
+  "legacy_fixture": "cod95_yandex.json",
+  "legacy_cases": [
+    "house-exact",
+    "micro-full",
+    "micro-omitted",
+    "micro-conflict",
+    "territory-full",
+    "territory-omitted",
+    "territory-conflict",
+    "snt-full",
+    "snt-conflict",
+    "city-after-street",
+    "city-after-conflict",
+    "numbered-settlement-conflict",
+    "wrong-region",
+    "wrong-city-same-street",
+    "wrong-street",
+    "wrong-house",
+    "block-omitted",
+    "block-conflict",
+    "structure-exact",
+    "structure-omitted",
+    "structure-conflict",
+    "litera-omitted",
+    "litera-conflict",
+    "fraction-exact",
+    "fraction-conflict",
+    "range-exact",
+    "range-partial",
+    "misplaced-flat-marker",
+    "known-typo",
+    "coarse-street",
+    "out-of-area"
+  ],
+  "parser_cases": [
+    {
+      "id": "numbered-locality",
+      "input": "Ленинградская обл, посёлок 7-й Учебный, ул Учебная, д 12",
+      "courier_zone": "",
+      "expected_known": {
+        "region.name": "ленинградская область",
+        "settlement.kind": "settlement",
+        "settlement.name": "7-й учебный",
+        "street.kind": "улица",
+        "street.name": "учебная",
+        "house": "12"
+      },
+      "expected_states": {},
+      "required_unresolved": false,
+      "query_excludes": [],
+      "required_reasons": []
+    },
+    {
+      "id": "city-after-house",
+      "input": "ул Учебная, д 12 к 2, г Тестоград, Ленинградская обл",
+      "courier_zone": "",
+      "expected_known": {
+        "region.name": "ленинградская область",
+        "settlement.name": "тестоград",
+        "settlement.kind": "city",
+        "street.name": "учебная",
+        "house": "12",
+        "block": "2"
+      },
+      "expected_states": {},
+      "required_unresolved": false,
+      "query_excludes": [],
+      "required_reasons": []
+    },
+    {
+      "id": "micro-and-territory",
+      "input": "Ленинградская обл, Примерский р-н, г Тестоград, мкр Северный, тер Учебная, ул Примерная, д 12",
+      "courier_zone": "",
+      "expected_known": {
+        "district_admin.name": "примерский",
+        "settlement.name": "тестоград",
+        "areas.0.kind": "microdistrict",
+        "areas.0.name": "северный",
+        "areas.1.kind": "territory",
+        "areas.1.name": "учебная",
+        "street.name": "примерная",
+        "house": "12"
+      },
+      "expected_states": {},
+      "required_unresolved": false,
+      "query_excludes": [],
+      "required_reasons": []
+    },
+    {
+      "id": "snt-no-street",
+      "input": "Ленинградская обл, СНТ Учебное, д 12",
+      "courier_zone": "",
+      "expected_known": {
+        "areas.0.kind": "snt",
+        "areas.0.name": "учебное",
+        "house": "12"
+      },
+      "expected_states": {
+        "street": "missing",
+        "settlement": "missing"
+      },
+      "required_unresolved": false,
+      "query_excludes": [],
+      "required_reasons": []
+    },
+    {
+      "id": "federal-city",
+      "input": "СПб, ул Учебная, д12к2, кв 8",
+      "courier_zone": "",
+      "expected_known": {
+        "region.name": "санкт-петербург",
+        "settlement.name": "санкт-петербург",
+        "street.kind": "улица",
+        "street.name": "учебная",
+        "house": "12",
+        "block": "2",
+        "flat": "8"
+      },
+      "expected_states": {},
+      "required_unresolved": false,
+      "query_excludes": [
+        "кв 8",
+        "квартира 8"
+      ],
+      "required_reasons": [],
+      "flat_kind": "apartment"
+    },
+    {
+      "id": "nested-federal-city",
+      "input": "Санкт-Петербург, г Примероград, ул Учебная, д 12",
+      "courier_zone": "",
+      "expected_known": {
+        "region.name": "санкт-петербург",
+        "settlement.name": "примероград",
+        "house": "12"
+      },
+      "expected_states": {},
+      "required_unresolved": false,
+      "query_excludes": [],
+      "required_reasons": []
+    },
+    {
+      "id": "compact-all-modifiers",
+      "input": "Санкт-Петербург, ул Учебная, д12к2 стр1 литера А",
+      "courier_zone": "",
+      "expected_known": {
+        "house": "12",
+        "block": "2",
+        "building": "1",
+        "litera": "а"
+      },
+      "expected_states": {},
+      "required_unresolved": false,
+      "query_excludes": [],
+      "required_reasons": []
+    },
+    {
+      "id": "litera-pl",
+      "input": "Санкт-Петербург, ул Учебная, д 12 литера ПЛ",
+      "courier_zone": "",
+      "expected_known": {
+        "house": "12",
+        "litera": "пл",
+        "street.kind": "улица"
+      },
+      "expected_states": {},
+      "required_unresolved": false,
+      "query_excludes": [],
+      "required_reasons": []
+    },
+    {
+      "id": "house-letter",
+      "input": "Санкт-Петербург, ул Учебная, д 12А",
+      "courier_zone": "",
+      "expected_known": {
+        "house": "12а"
+      },
+      "expected_states": {
+        "litera": "missing"
+      },
+      "required_unresolved": false,
+      "query_excludes": [],
+      "required_reasons": []
+    },
+    {
+      "id": "fraction-house",
+      "input": "Санкт-Петербург, ул Учебная, д 12/3",
+      "courier_zone": "",
+      "expected_known": {
+        "house": "12/3"
+      },
+      "expected_states": {
+        "block": "missing"
+      },
+      "required_unresolved": false,
+      "query_excludes": [],
+      "required_reasons": []
+    },
+    {
+      "id": "range-house",
+      "input": "Санкт-Петербург, ул Учебная, д 12–14",
+      "courier_zone": "",
+      "expected_known": {
+        "house": "12-14"
+      },
+      "expected_states": {},
+      "required_unresolved": false,
+      "query_excludes": [],
+      "required_reasons": []
+    },
+    {
+      "id": "leading-zero",
+      "input": "Санкт-Петербург, ул Учебная, д 012",
+      "courier_zone": "",
+      "expected_known": {
+        "house": "012"
+      },
+      "expected_states": {},
+      "required_unresolved": false,
+      "query_excludes": [],
+      "required_reasons": []
+    },
+    {
+      "id": "misplaced-marker",
+      "input": "Санкт-Петербург, ул Учебная, кв. д 12 к 2 кв 8",
+      "courier_zone": "",
+      "expected_known": {
+        "house": "12",
+        "block": "2",
+        "flat": "8"
+      },
+      "expected_states": {},
+      "required_unresolved": false,
+      "query_excludes": [
+        "кв",
+        "квартира"
+      ],
+      "required_reasons": [
+        "misplaced_flat_marker"
+      ],
+      "flat_kind": "apartment"
+    },
+    {
+      "id": "flat-before-house",
+      "input": "Санкт-Петербург, ул Учебная, кв 8, д 12 к 2",
+      "courier_zone": "",
+      "expected_known": {
+        "house": "12",
+        "block": "2",
+        "flat": "8"
+      },
+      "expected_states": {},
+      "required_unresolved": false,
+      "query_excludes": [
+        "кв",
+        "квартира"
+      ],
+      "required_reasons": [],
+      "flat_kind": "apartment"
+    },
+    {
+      "id": "delivery-details",
+      "input": "Санкт-Петербург, ул Учебная, д 12, офис 77, подъезд 3, этаж 5, комментарий: оставить у двери",
+      "courier_zone": "",
+      "expected_known": {
+        "house": "12",
+        "flat": "77",
+        "entrance": "3",
+        "floor": "5"
+      },
+      "expected_states": {},
+      "required_unresolved": false,
+      "query_excludes": [
+        "офис",
+        "подъезд",
+        "этаж",
+        "оставить у двери"
+      ],
+      "required_reasons": [],
+      "flat_kind": "office"
+    },
+    {
+      "id": "zone-is-not-region",
+      "input": "ул Учебная, д 12",
+      "courier_zone": "Примерская зона",
+      "expected_known": {
+        "street.name": "учебная",
+        "house": "12"
+      },
+      "expected_states": {
+        "region": "missing",
+        "settlement": "missing",
+        "district_admin": "missing"
+      },
+      "required_unresolved": false,
+      "query_excludes": [
+        "Примерская зона"
+      ],
+      "required_reasons": []
+    },
+    {
+      "id": "numbered-street",
+      "input": "Санкт-Петербург, 15-я линия Учебного острова, д 12",
+      "courier_zone": "",
+      "expected_known": {
+        "street.kind": "линия",
+        "street.name": "15-я учебного острова",
+        "house": "12"
+      },
+      "expected_states": {},
+      "required_unresolved": false,
+      "query_excludes": [],
+      "required_reasons": []
+    },
+    {
+      "id": "conflicting-house",
+      "input": "Санкт-Петербург, ул Учебная, д 12, д 14",
+      "courier_zone": "",
+      "expected_known": {
+        "street.name": "учебная"
+      },
+      "expected_states": {
+        "house": "conflict"
+      },
+      "required_unresolved": true,
+      "query_excludes": [],
+      "required_reasons": []
+    },
+    {
+      "id": "unresolved-numeric",
+      "input": "7-й Учебный 12",
+      "courier_zone": "",
+      "expected_known": {},
+      "expected_states": {
+        "house": "ambiguous"
+      },
+      "required_unresolved": true,
+      "query_excludes": [],
+      "required_reasons": []
+    },
+    {
+      "id": "unrecognized-note",
+      "input": "Санкт-Петербург, ул Учебная, д 12, НЕРАЗОБРАНО_77",
+      "courier_zone": "",
+      "expected_known": {
+        "house": "12"
+      },
+      "expected_states": {},
+      "required_unresolved": true,
+      "query_excludes": [
+        "НЕРАЗОБРАНО_77"
+      ],
+      "required_reasons": []
+    },
+    {
+      "id": "unicode-spaces",
+      "input": "Санкт - Петербург, ул Ёлочная, д 12",
+      "courier_zone": "",
+      "expected_known": {
+        "region.name": "санкт-петербург",
+        "street.name": "елочная",
+        "house": "12"
+      },
+      "expected_states": {},
+      "required_unresolved": false,
+      "query_excludes": [],
+      "required_reasons": []
+    },
+    {
+      "id": "village-marker",
+      "input": "Ленинградская обл, д Учебная, ул Примерная, д 12",
+      "courier_zone": "",
+      "expected_known": {
+        "settlement.kind": "village",
+        "settlement.name": "учебная",
+        "house": "12"
+      },
+      "expected_states": {},
+      "required_unresolved": false,
+      "query_excludes": [],
+      "required_reasons": []
+    },
+    {
+      "id": "duplicate-locality",
+      "input": "Ленинградская обл, г Тестоград, ул Учебная, д 12, г Тестоград",
+      "courier_zone": "",
+      "expected_known": {
+        "settlement.kind": "city",
+        "settlement.name": "тестоград",
+        "house": "12"
+      },
+      "expected_states": {},
+      "required_unresolved": false,
+      "query_excludes": [],
+      "required_reasons": []
+    },
+    {
+      "id": "conflicting-locality",
+      "input": "Ленинградская обл, г Тестоград, ул Учебная, д 12, г Другоград",
+      "courier_zone": "",
+      "expected_known": {
+        "house": "12"
+      },
+      "expected_states": {
+        "settlement": "conflict"
+      },
+      "required_unresolved": true,
+      "query_excludes": [],
+      "required_reasons": []
+    }
+  ],
+  "identity_cases": [
+    {
+      "id": "same-building-flats",
+      "left": {
+        "input": "Санкт-Петербург, ул Учебная, д 12 к 2, кв 8",
+        "courier_zone": "Зона А"
+      },
+      "right": {
+        "input": "Санкт-Петербург, ул Учебная, д 12к2, кв 9",
+        "courier_zone": "Зона Б"
+      },
+      "evidence_condition": "same independently verified building and all distinguishing components resolved",
+      "expected": "same"
+    },
+    {
+      "id": "different-blocks",
+      "left": {
+        "input": "Санкт-Петербург, ул Учебная, д 12 к 2",
+        "courier_zone": ""
+      },
+      "right": {
+        "input": "Санкт-Петербург, ул Учебная, д 12 к 3",
+        "courier_zone": ""
+      },
+      "evidence_condition": "independently verified distinct building tuples",
+      "expected": "distinct"
+    },
+    {
+      "id": "building-vs-block",
+      "left": {
+        "input": "Санкт-Петербург, ул Учебная, д 12 к 2",
+        "courier_zone": ""
+      },
+      "right": {
+        "input": "Санкт-Петербург, ул Учебная, д 12 стр 2",
+        "courier_zone": ""
+      },
+      "evidence_condition": "independently verified distinct building tuples",
+      "expected": "distinct"
+    },
+    {
+      "id": "house-fraction-vs-block",
+      "left": {
+        "input": "Санкт-Петербург, ул Учебная, д 12/3",
+        "courier_zone": ""
+      },
+      "right": {
+        "input": "Санкт-Петербург, ул Учебная, д 12 к 3",
+        "courier_zone": ""
+      },
+      "evidence_condition": "independently verified distinct building tuples",
+      "expected": "distinct"
+    },
+    {
+      "id": "different-literal",
+      "left": {
+        "input": "Санкт-Петербург, ул Учебная, д 12 литера А",
+        "courier_zone": ""
+      },
+      "right": {
+        "input": "Санкт-Петербург, ул Учебная, д 12 литера Б",
+        "courier_zone": ""
+      },
+      "evidence_condition": "independently verified distinct building tuples",
+      "expected": "distinct"
+    },
+    {
+      "id": "city-collision",
+      "left": {
+        "input": "Ленинградская обл, г Тестоград, ул Учебная, д 12",
+        "courier_zone": ""
+      },
+      "right": {
+        "input": "Ленинградская обл, г Другоград, ул Учебная, д 12",
+        "courier_zone": ""
+      },
+      "evidence_condition": "independently verified distinct locality/building tuples",
+      "expected": "distinct"
+    },
+    {
+      "id": "unproven-key",
+      "left": {
+        "input": "Санкт-Петербург, ул Учебная, д 12",
+        "courier_zone": ""
+      },
+      "right": {
+        "input": "Санкт-Петербург, ул Учебная, д 12, кв 8",
+        "courier_zone": ""
+      },
+      "evidence_condition": "only parsed strings or matching street and house words; uniqueness not proven",
+      "expected": "unavailable"
+    },
+    {
+      "id": "missing-block-no-proof",
+      "left": {
+        "input": "Санкт-Петербург, ул Учебная, д 12",
+        "courier_zone": ""
+      },
+      "right": {
+        "input": "Санкт-Петербург, ул Учебная, д 12 к 2",
+        "courier_zone": ""
+      },
+      "evidence_condition": "left block missing, not proven absent",
+      "expected": "unavailable"
+    },
+    {
+      "id": "unknown-area-no-proof",
+      "left": {
+        "input": "Ленинградская обл, г Тестоград, тер Северная, ул Учебная, д 12",
+        "courier_zone": ""
+      },
+      "right": {
+        "input": "Ленинградская обл, г Тестоград, ул Учебная, д 12",
+        "courier_zone": ""
+      },
+      "evidence_condition": "area omitted on right, no proof of same building",
+      "expected": "unavailable"
+    },
+    {
+      "id": "street-id-not-building-id",
+      "left": {
+        "input": "Санкт-Петербург, ул Учебная, д 12",
+        "courier_zone": ""
+      },
+      "right": {
+        "input": "Санкт-Петербург, ул Учебная, д 14",
+        "courier_zone": ""
+      },
+      "evidence_condition": "same GAR street ID only, no verified building identity",
+      "expected": "unavailable"
+    },
+    {
+      "id": "same-gar-building",
+      "left": {
+        "input": "Санкт-Петербург, ул Учебная, д 12 к 2",
+        "courier_zone": ""
+      },
+      "right": {
+        "input": "СПб, Учебная улица, д12к2, кв 9",
+        "courier_zone": ""
+      },
+      "evidence_condition": "same independently verified current GAR building ID; no conflicting components",
+      "expected": "same"
+    }
+  ],
+  "decision_cases": [
+    {
+      "id": "all-components-proven",
+      "conditions": [
+        "all required and supplied components match",
+        "unique house",
+        "valid finite coordinates inside region"
+      ],
+      "expected_verdict": "verified",
+      "route_gate": "allow"
+    },
+    {
+      "id": "optional-area-missing",
+      "conditions": [
+        "explicit microdistrict absent from candidate text",
+        "core components match"
+      ],
+      "expected_verdict": "review",
+      "route_gate": "hold"
+    },
+    {
+      "id": "area-conflict",
+      "conditions": [
+        "explicit different territory",
+        "other components match",
+        "generic override requested"
+      ],
+      "expected_verdict": "rejected",
+      "route_gate": "block"
+    },
+    {
+      "id": "region-conflict",
+      "conditions": [
+        "explicit different region",
+        "same locality street and house",
+        "generic override requested"
+      ],
+      "expected_verdict": "rejected",
+      "route_gate": "block"
+    },
+    {
+      "id": "block-missing",
+      "conditions": [
+        "requested block 2",
+        "candidate omits block",
+        "no evidence of absence"
+      ],
+      "expected_verdict": "review",
+      "route_gate": "hold"
+    },
+    {
+      "id": "extra-block",
+      "conditions": [
+        "request block missing",
+        "candidate explicit block 2",
+        "no unique identity"
+      ],
+      "expected_verdict": "review",
+      "route_gate": "hold"
+    },
+    {
+      "id": "range-partial",
+      "conditions": [
+        "request full house 12-14",
+        "candidate full house 12"
+      ],
+      "expected_verdict": "rejected",
+      "route_gate": "block"
+    },
+    {
+      "id": "coarse-card",
+      "conditions": [
+        "request house",
+        "candidate street only"
+      ],
+      "expected_verdict": "review",
+      "route_gate": "hold"
+    },
+    {
+      "id": "multiple-viable-buildings",
+      "conditions": [
+        "two equally plausible building identities",
+        "no decisive evidence"
+      ],
+      "expected_verdict": "ambiguous",
+      "route_gate": "hold"
+    },
+    {
+      "id": "outside-region",
+      "conditions": [
+        "all textual address evidence matches",
+        "coordinate outside allowed region"
+      ],
+      "expected_verdict": "verified",
+      "route_gate": "blocked_outside"
+    },
+    {
+      "id": "non-finite-coordinate",
+      "conditions": [
+        "all textual address evidence matches",
+        "coordinate NaN or Inf"
+      ],
+      "expected_verdict": "verified",
+      "route_gate": "blocked_invalid_coordinates"
+    },
+    {
+      "id": "no-result",
+      "conditions": [
+        "lookup completed successfully",
+        "no candidates"
+      ],
+      "expected_verdict": "not_found",
+      "route_gate": "block"
+    },
+    {
+      "id": "technical-timeout",
+      "conditions": [
+        "lookup timeout"
+      ],
+      "expected_verdict": "technical_error",
+      "route_gate": "block"
+    }
+  ]
+}
