@@ -106,7 +106,7 @@ def _alternation(values) -> str:
 
 
 # ASCII digits only; do not silently coerce OCR or Unicode confusables.
-_NUMBER = r"[0-9]+(?:[/\-–—‑‐][0-9]+)?(?:[а-яёa-z](?![0-9]))?"
+_NUMBER = r"[0-9]+(?:[/\-–—‑‐][0-9]+)?(?:[а-яёa-z](?=\s|$|(?:к|корп|корпус|стр|строение)\.?\s*[0-9]))?"
 _VALUE = re.compile(_NUMBER, re.I)
 _LITERA = re.compile(r"[а-яёa-z0-9]+", re.I)
 _NUM_MARK = re.compile(r"(" + _alternation(NUMERIC) + r")\.?\s*(?=[0-9])", re.I)
@@ -122,7 +122,7 @@ _NOTES = re.compile(r"(?<!\w)(?:комментарий|примечание)\s*:
 _MISPLACED = re.compile(r"(?<!\w)кв\.?\s+(?=(?:д|дом)\.?\s*[0-9])", re.I)
 # Names with unrecognized punctuation or standalone trailing numbers are
 # deliberately not treated as safe geography.
-_NAME = re.compile(r"[\w\u0300-\u036f]+(?:[ .\-–—‑‐]+[\w\u0300-\u036f]+)*", re.UNICODE)
+_NAME = re.compile(r"[\w\u0300-\u036f]+(?:[\s.\-–—‑‐]+[\w\u0300-\u036f]+)*", re.UNICODE)
 
 
 def _safe_name(value: str) -> bool:
@@ -204,6 +204,9 @@ def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
             named("district_admin", "admin_district", match[1], start, end, "admin_district")
             return
         match = _PLACE.fullmatch(raw)
+        if match and _STREET.search(match[2]):
+            unknown(start, end, "unresolved_geography_boundary")
+            return
         if match:
             marker, name = match.groups()
             marker = marker.lower()
@@ -298,8 +301,9 @@ def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
         misplaced = _MISPLACED.search(original, start, end)
         if misplaced:
             if original[start:misplaced.start()].strip():
-                geographic(start, misplaced.start())
-            unknown(misplaced.start(), misplaced.end(), "misplaced_flat_marker")
+                geographic(start, len(original[:misplaced.start()].rstrip()))
+            # A misplaced label is known non-geographic evidence, not a locality.
+            unresolved.append(ev(misplaced.start(), misplaced.end(), "misplaced_flat_marker"))
             reasons.append("misplaced_flat_marker")
             numeric(misplaced.end(), end)
             continue
@@ -314,7 +318,9 @@ def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
         else:
             geographic(start, end)
 
-    if federal and fields["region"].state == "known" and fields["settlement"].state == "missing":
+    if (federal and fields["region"].state == "known"
+            and fields["settlement"].state == "missing"
+            and all(e.rule == "misplaced_flat_marker" for e in unresolved)):
         fields["settlement"] = Component(NamedPlace("city", "санкт-петербург"),
                                          "known", "supported", tuple(federal))
     if len(flat_kinds) > 1:
