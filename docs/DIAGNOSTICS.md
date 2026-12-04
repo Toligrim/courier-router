@@ -1,72 +1,84 @@
 # Диагностика Courier Router
 
-Приложение пишет JSON Lines через стандартный Python logging.
-На production: `/var/log/courier-router/application.jsonl`.
-Локально: `data/logs/application.jsonl`; переменная `COURIER_LOG_FILE`
-переопределяет путь. Настройка VPS — `ops/courier-router-diagnostics.conf`.
-Логи принадлежат `courier-router`, каталог 0750, файлы 0600. Не публикуйте их:
-поисковые адреса являются служебными данными.
+JSON Lines, schema_version=1. Логи содержат структурированные события без
+текста адресов, кандидатов, URL, телефонов, заказов, исходников и сообщений
+исключений. Traceback содержит только классы исключений, имена функций и
+номера строк. Это схема событий приложения, не сторонних access/debug logs.
+Не включайте debug/HTTP wire logging. Не публикуйте журналы: старые файлы могут
+содержать прежние данные. На production путь /var/log/courier-router/application.jsonl,
+локально data/logs/application.jsonl; COURIER_LOG_FILE переопределяет путь.
+DEV и production используют отдельные журналы. Файлы 0600, каталог 0750.
+Не менять production без согласования.
 
-## Найти ошибку
+## Найти инцидент
 
-Пользователь передаёт **номер ошибки**, показанный на странице. Это
-`request_id`, который есть и в заголовке HTTP `X-Request-ID`.
+Номер ошибки в friendly UI и X-Request-ID — серверный request_id. run_id
+связывает события попытки с каталогом маршрута; source_row — номер строки
+исходной таблицы, не номер заказа. Для CLI используются отдельные ID.
 
 ```bash
 sudo rg -F 'НОМЕР_ОШИБКИ' /var/log/courier-router/application.jsonl*
-sudo tail -n 100 /var/log/courier-router/application.jsonl
-sudo journalctl -u courier-router-web.service --since '2026-10-26 13:00:00' --no-pager
 ```
 
-Если `rg` не установлен на сервере, используйте `sudo grep -F`.
-Поле `release` содержит метку релиза (задаётся при развёртывании
-через `COURIER_RELEASE`), но не доказывает фактически загруженный Git SHA. Время JSON — UTC (`Z`); Москва = UTC+3. `journalctl` использует часовой пояс
-сервера, его можно явно задать: `sudo env TZ=Europe/Moscow journalctl ...`.
+Используйте фактический путь среды. При отсутствии rg — grep -F. release —
+метка окружения, не доказательство SHA. Время UTC. События stage.failed
+содержат stage_code (parse_error, geocode_error, matrix_error, solver_error,
+geometry_error, render_error, diagnostics_error) и reason (например timeout,
+http_error, transport_error, not_found, internal_error). Solver infeasible
+и допустимый fallback geometry отмечаются отдельно. Сетевой сбой не равен
+пустому поиску. Поддерживаемые коды и allowlist полей определяет diagnostics.py.
 
-`run_id` связывает события попытки с каталогом маршрута. События содержат
-начала/завершения этапов, длительности в мс, число заказов, использование
-кэша, нормализованный поисковый адрес без квартиры, результаты и повторы
-поиска, ответы маршрутизатора, проверки координат и исключения с traceback.
-Не записываются тела запросов, загруженные таблицы, телефоны, оплаты,
-пароли, токены и cookies. Известные секреты окружения и поля авторизации
-маскируются. Traceback не включает значения локальных переменных.
+## Отчёты и строки
 
-Основные события: `route.build.started`, `stage.started/completed/failed`,
-`geocoder.lookup.started/completed/failed`, `geocoder.stop.completed`,
-`routing.response`, `route.build.failed/completed`, `request.completed`.
-Поле `reason` различает `timeout`, `blocked`, `unavailable`, `extraction`.
-`not_found` означает пустой поиск, а не техническую ошибку чтения.
+Перед матрицей/оптимизацией сохраняются:
+- geocoding-report.json — совместимый приватный V1 отчёт с данными маршрута;
+  не публиковать, не использовать как журнал; атомарная запись 0600. Сохраняется после успешного
+  геокодирования остановок, даже если depot/ORS/solver/render затем ошибутся.
+- geocoding-diagnostics.json — безопасный структурированный JSON,
+  атомарная замена, 0600, schema_version=1, request_id, run_id, complete,
+  stops. Каждая строка имеет source_row, outcome, reason_codes; при
+  наличии evidence — source, provider, resolver_status, resolver_version,
+  normalizer_version, dictionary_version, extractor_version (текущая
+  политика raw cache), normalization_status, candidate_count, score,
+  confidence и precision. Не содержит точных координат и текстов.
+  См. [JSON Schema](geocoding-diagnostics.schema.json).
 
-## Хранение и ограничения
+При fail-fast отчёт содержит все распознанные строки: обработанные,
+rejected/not_found/technical_error и not_attempted. complete=false —
+геокодирование не завершено; это НЕ готовый черновик, не признак того,
+что все адреса проверены. COD-106 реализует продолжение обработки всех
+точек и черновик. При ошибке парсинга stops пустой. На PDF failure
+удаляются приватные файлы, безопасный отчёт сохраняется, если был создан.
+Если запись отчёта после успеха не удалась, ORS не вызывается; при
+ошибке записи на аварийном пути исходное исключение не подменяется.
+not_attempted означает, что финальная проверка строки не выполнена:
+batch-prefetch V1 мог уже запросить кандидатов для последующих строк.
 
-При достижении 5 MiB файл ротируется в `.1` … `.5`: активный файл и пять
-архивов занимают примерно 30 MiB. Срок хранения зависит от интенсивности;
-гарантированного хранения за фиксированное число дней нет. Внешний
-logrotate для этих файлов не нужен. Журнал не теряется при перезапуске
-web или VPS, но старые события вытесняются при ротации. Файловая запись
-сбрасывается после каждого события. Это диагностика, а не резервная копия:
-при потере VPS локальные логи тоже потеряются.
+reason_codes описывают реально применённые V1 проверки: street_conflict,
+house_mismatch, block_missing, structure_mismatch,
+administrative_tokens_missing, locality_tokens_missing и другие.
+Отсутствующее слово locality НЕ доказывает явный конфликт (COD-101).
+Старый cache без evidence — legacy_evidence_unavailable; не пересчитывать
+его только ради логов. alias_hit/final_cache_hit/cache_refresh/provider_result/provider_attempt
+показывают источник; отдельные batch события raw_cache_hit/miss/stale/retry
+не привязаны к одной строке. candidate_count — число сохранённых кандидатов,
+не количество всех результатов Яндекса. Никаких изменений правил доверия,
+score, retry или общего override в COD-96.
 
-Поддерживается текущий однопроцессный запуск uvicorn. Перед переходом к
-нескольким процессам нужен единый writer (journald/collector/queue), поскольку
-RotatingFileHandler не координирует ротацию между процессами. Команды CLI
-по умолчанию пишут в локальный журнал; не направляйте несколько процессов
-одновременно в production JSON-файл.
+## Хранение
 
-Если файл недоступен/диск заполнен, запись остаётся в stderr/journal, а
-построение маршрута продолжается. Ищите `logging.file_unavailable` и
-`application log write failed`. Ошибки процесса и запуска смотрите через
-`journalctl`; приложение не меняет настройки остальных служб journald.
+Ротация 5 MiB, пять архивов (примерно 30 MiB), срок зависит от объёма.
+Текущий однопроцессный uvicorn; несколько writers требуют отдельного
+решения. При недоступном файле остаётся stderr/journal, при ошибке
+записи safe report после геокодирования маршрут блокируется.
+Отчёты хранятся в приватном каталоге run, подчиняются его retention;
+DEV dry-run 14 суток не удаляет файлы автоматически. Старые журналы
+не переписываются; оценить их очистку отдельно. Обновление/rollback
+по [ops/README.md](../ops/README.md).
 
-## Установка и откат
-
-После review эффективной конфигурации и явного разрешения на изменение
-production установите адаптированный drop-in из `ops/courier-router-diagnostics.conf`, выполните
-`sudo systemctl daemon-reload`, затем перезапустите **только**
-`courier-router-web.service`. systemd создаёт каталог с разрешённой записью
-даже при `ProtectSystem=strict`. Проверьте `logging.ready`, права файла и
-`curl --fail http://127.0.0.1:8100/health`.
-
-Для rollback сначала проверить эффективные systemd overrides, venv и пути
-импорта. Вернуть согласованную предыдущую конфигурацию и релиз по процедуре
-из [ops/README.md](../ops/README.md). Логи лежат отдельно от релизов.
+Для диагностики запуска используйте `journalctl -u courier-router-web.service`
+или соответствующий DEV unit. Настройка логов VPS —
+[ops/courier-router-diagnostics.conf](../ops/courier-router-diagnostics.conf).
+При согласованном изменении drop-in проверить effective unit, daemon-reload,
+перезапустить только целевой сервис, проверить /health, logging.ready и права.
+Не направлять несколько CLI-процессов в один production JSON-файл.

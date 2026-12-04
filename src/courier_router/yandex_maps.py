@@ -16,7 +16,7 @@ import logging
 import time
 from dataclasses import dataclass
 from .address_dictionary import street_conflict
-from .diagnostics import log_event, safe_url
+from .diagnostics import log_event
 from .errors import GeocodingError
 
 os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", os.path.expanduser("~/.cache/ms-playwright"))
@@ -297,22 +297,22 @@ def lookup_batch(items: list[tuple[str, str, tuple[float, float] | None]]
                     for attempt in range(1, 3):
                         page = None
                         started = time.monotonic()
-                        log_event("geocoder.lookup.started", query=address, attempt=attempt)
+                        log_event("geocoder.lookup.started", attempt=attempt)
                         try:
                             page = ctx.new_page()
                             out[key] = _one(page, address, near)
                             result = out[key]
-                            log_event("geocoder.lookup.completed", query=address, attempt=attempt,
-                                      found=result is not None, title=result.title if result else None,
-                                      url=safe_url(page.url), elapsed_ms=round((time.monotonic()-started)*1000, 1))
+                            log_event("geocoder.lookup.completed", attempt=attempt,
+                                      found=result is not None, reason="candidate_selected" if result else "not_found",
+                                      elapsed_ms=round((time.monotonic()-started)*1000, 1))
                             break
                         except Exception as exc:
                             error = _failure(exc, "lookup" if page is not None else "page creation")
                             out[key] = error
                             retry = error.code == "timeout" and attempt < 2
                             log_event("geocoder.lookup.failed", level=logging.WARNING if retry else logging.ERROR,
-                                      exc_info=True, query=address, attempt=attempt, reason=error.code,
-                                      retry=retry, url=safe_url(page.url) if page is not None else None,
+                                      exc_info=True, attempt=attempt, reason=error.code,
+                                      retry=retry,
                                       elapsed_ms=round((time.monotonic()-started)*1000, 1))
                             if not retry:
                                 break

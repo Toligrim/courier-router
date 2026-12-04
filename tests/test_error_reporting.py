@@ -42,7 +42,8 @@ def test_web_errors_are_friendly_and_correlated(tmp_path, monkeypatch, caplog, c
     failed = [r for r in caplog.records if r.getMessage() == "route.build.failed"]
     assert len(failed) == 1 and failed[0].event_fields["request_id"] == request_id
     assert failed[0].event_fields["run_id"]
-    assert failed[0].exc_info
+    assert failed[0].event_fields["error_type"] == "GeocodingError"
+    assert failed[0].exc_info is None
     client.close()
 
 
@@ -129,7 +130,8 @@ def test_unexpected_http_endpoint_error_is_logged_and_safe(tmp_path, monkeypatch
     assert response.status_code == 500
     assert "private-database-path" not in response.text
     assert response.headers["X-Request-ID"] in response.text
-    assert any(r.getMessage() == "request.failed" and r.exc_info for r in caplog.records)
+    assert any(r.getMessage() == "request.failed" and r.event_fields.get("error_type") == "RuntimeError"
+               and r.exc_info is None for r in caplog.records)
 
 
 def test_transient_failure_does_not_break_optional_yandex_crosscheck(tmp_path, monkeypatch):

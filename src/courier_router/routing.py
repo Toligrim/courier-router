@@ -1,7 +1,7 @@
 from __future__ import annotations
 import time
 import httpx
-from .diagnostics import log_event, safe_url
+from .diagnostics import log_event, error_reason
 
 ORS_BASE_URL = "https://api.heigit.org/openrouteservice/v2"
 RETRYABLE_ROUTING_STATUS = {500, 502, 503, 504}
@@ -24,15 +24,15 @@ class ORSRouter:
             started = time.monotonic()
             try:
                 response = self.client.post(url, json=payload)
-            except httpx.TransportError:
+            except httpx.TransportError as exc:
                 log_event("routing.request.failed", level=30, exc_info=True,
-                          provider=self.name, attempt=attempt+1, url=safe_url(url), retry=attempt<2,
+                          provider=self.name, attempt=attempt+1, retry=attempt<2, reason=error_reason(exc),
                           elapsed_ms=round((time.monotonic()-started)*1000, 1))
                 if attempt == 2:
                     raise
             else:
                 log_event("routing.response", provider=self.name, attempt=attempt+1,
-                          status=response.status_code, url=safe_url(url),
+                          status=response.status_code,
                           elapsed_ms=round((time.monotonic()-started)*1000, 1))
                 if response.status_code not in RETRYABLE_ROUTING_STATUS or attempt == 2:
                     response.raise_for_status()
