@@ -73,13 +73,15 @@ courier-web serve
 
 ## Серверное развёртывание
 
-Постоянный веб-сервис размещается на VPS. Приложение слушает loopback,
-nginx обеспечивает reverse proxy; внешний доступ только по HTTPS.
-Не открывайте порт FastAPI напрямую в интернет.
+Production размещается на VPS, где приложение слушает loopback за nginx.
+Отдельный DEV планируется на Raspberry Pi 5: loopback origin, Cloudflare Tunnel
+и Cloudflare Access. Для обоих окружений внешний доступ только по HTTPS;
+не открывайте порт FastAPI напрямую в интернет. Сохраняйте `WEB_HTTPS_ONLY=1`.
 
 Схема, systemd, релизы, данные, проверки и rollback: [ops/README.md](ops/README.md).
-Фактические адреса, версии и конфигурацию сверяйте по
-[состоянию окружений](docs/DEPLOYMENT_STATE.md) и на VPS.
+План DEV: [docs/DEV_DEPLOYMENT.md](docs/DEV_DEPLOYMENT.md).
+Фактическое состояние сверяйте по [состоянию окружений](docs/DEPLOYMENT_STATE.md),
+Linear и на соответствующем хосте.
 
 ## Формат таблицы
 

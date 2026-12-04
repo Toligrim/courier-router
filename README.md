@@ -71,8 +71,10 @@ LLM намеренно не участвует в математической �
 Телефон и данные оплаты в LLM не отправляются.
 
 - [Локальная установка и тесты](INSTALL.md).
+- [Воспроизводимая сборка V2](docs/BUILD_REPRODUCIBILITY.md).
 - [Веб-интерфейс и локальный запуск](WEB_DEPLOYMENT.md).
-- [Эксплуатация на VPS](ops/README.md).
+- [Эксплуатация production и DEV](ops/README.md).
+- [Проектная схема DEV на Raspberry Pi](docs/DEV_DEPLOYMENT.md).
 - [Состояние окружений и источники истины](docs/DEPLOYMENT_STATE.md).
 - [Архитектура](docs/ARCHITECTURE.md).
 - [Конвертация маршрутных PDF](PDF_CONVERTER.md).
