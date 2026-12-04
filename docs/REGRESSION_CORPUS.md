@@ -12,45 +12,45 @@
 Машиночитаемые случаи: [cod95_yandex.json](../tests/fixtures/cod95_yandex.json).
 `expected` — контракт V2: статус resolver, решение о координате и смысл
 причины; V1 не имеет полного контракта структурированных причин (COD-96/101).
-`known_v1` — конкретное предполагаемое расхождение, выявленное по исходникам,
-до запуска не считать измеренным результатом. Все cases проверяют реальный
+`known_v1` — конкретное расхождение V1, подтверждённое offline baseline
+04.12.2026 (Linear COD-95, отчёт d48a290a). Все cases проверяют реальный
 resolver и CLI с mock YResult, исходную строку, удаление квартиры из query,
 координаты, флаги review и отсутствие принятой cache-записи для отказов.
 При блокировке координаты из stub не считаются разрешёнными для маршрута.
 
-| ID | Ожидаемый статус V2 | Решение V2 | Причина | Ожидаемое расхождение V1 |
+| ID | Ожидаемый статус V2 | Решение V2 | Причина | Измеренный V1 статус / решение / тест |
 |---|---|---|---|---|
-| house-exact | verified | accepted | Подтверждены регион, город, улица, дом и корпус | — |
-| micro-full | verified | accepted | Полный микрорайон и остальные компоненты совпадают | — |
-| micro-omitted | review | review | Отсутствие микрорайона при совпадении основных компонентов — сверка, не запрет | strong_mismatch/blocked_mismatch (COD-101) |
-| micro-conflict | strong_mismatch | blocked_mismatch | Явно другой микрорайон | — |
-| territory-full | verified | accepted | Территория и дом подтверждены | — |
-| territory-omitted | review | review | Отсутствует территория, основные компоненты совпадают | — |
-| territory-conflict | strong_mismatch | blocked_mismatch | Явное противоречие территории | review/review (COD-101) |
-| snt-full | verified | accepted | СНТ явно совпадает | — |
-| snt-conflict | strong_mismatch | blocked_mismatch | Одноимённая улица в другом СНТ | — |
-| city-after-street | verified | accepted | Явный город после улицы совпадает | — |
-| city-after-conflict | strong_mismatch | blocked_mismatch | Город после улицы не должен игнорироваться | — |
-| numbered-settlement-conflict | strong_mismatch | blocked_mismatch | Номер посёлка является частью его имени | verified/accepted (COD-99/COD-101) |
-| wrong-region | strong_mismatch | blocked_mismatch | Явно другой регион | review/review (COD-101) |
-| wrong-city-same-street | strong_mismatch | blocked_mismatch | Одноимённая улица и дом другого города | — |
-| wrong-street | strong_mismatch | blocked_mismatch | Другая улица при совпадении номера дома | — |
-| wrong-house | strong_mismatch | blocked_mismatch | Другой номер дома | — |
-| block-omitted | review | review | Корпус не подтверждён | — |
-| block-conflict | strong_mismatch | blocked_mismatch | Явно другой корпус | — |
-| structure-exact | verified | accepted | Строение совпадает | — |
-| structure-omitted | review | review | Строение отсутствует в карточке | — |
-| structure-conflict | strong_mismatch | blocked_mismatch | Явно другое строение | — |
-| litera-omitted | review | review | Литера не подтверждена | — |
-| litera-conflict | strong_mismatch | blocked_mismatch | Явно другая литера | — |
-| fraction-exact | verified | accepted | Дробь дома совпадает | — |
-| fraction-conflict | strong_mismatch | blocked_mismatch | Другая дробь дома | — |
-| range-exact | verified | accepted | Составной номер сохранён | — |
-| range-partial | strong_mismatch | blocked_mismatch | Один конец диапазона не равен составному номеру | — |
-| misplaced-flat-marker | verified | accepted | Лишний маркер квартиры не удаляет дом и корпус | — |
-| known-typo | verified | accepted | Известная опечатка нормализуется, исходный ввод сохраняется | — |
-| coarse-street | review | review | Карточка улицы не подтверждает дом | — |
-| out-of-area | verified | blocked_outside | Текстовое совпадение не разрешает координаты вне региона | — |
+| house-exact | verified | accepted | Подтверждены регион, город, улица, дом и корпус | verified / accepted / PASS |
+| micro-full | verified | accepted | Полный микрорайон и остальные компоненты совпадают | verified / accepted / PASS |
+| micro-omitted | review | review | Отсутствие микрорайона при совпадении основных компонентов — сверка, не запрет | strong_mismatch / blocked_mismatch / XFAIL (COD-101) |
+| micro-conflict | strong_mismatch | blocked_mismatch | Явно другой микрорайон | strong_mismatch / blocked_mismatch / PASS |
+| territory-full | verified | accepted | Территория и дом подтверждены | verified / accepted / PASS |
+| territory-omitted | review | review | Отсутствует территория, основные компоненты совпадают | review / review / PASS |
+| territory-conflict | strong_mismatch | blocked_mismatch | Явное противоречие территории | review / review / XFAIL (COD-101) |
+| snt-full | verified | accepted | СНТ явно совпадает | verified / accepted / PASS |
+| snt-conflict | strong_mismatch | blocked_mismatch | Одноимённая улица в другом СНТ | strong_mismatch / blocked_mismatch / PASS |
+| city-after-street | verified | accepted | Явный город после улицы совпадает | verified / accepted / PASS |
+| city-after-conflict | strong_mismatch | blocked_mismatch | Город после улицы не должен игнорироваться | strong_mismatch / blocked_mismatch / PASS |
+| numbered-settlement-conflict | strong_mismatch | blocked_mismatch | Номер посёлка является частью его имени | verified / accepted / XFAIL (COD-99/COD-101) |
+| wrong-region | strong_mismatch | blocked_mismatch | Явно другой регион | review / review / XFAIL (COD-101) |
+| wrong-city-same-street | strong_mismatch | blocked_mismatch | Одноимённая улица и дом другого города | strong_mismatch / blocked_mismatch / PASS |
+| wrong-street | strong_mismatch | blocked_mismatch | Другая улица при совпадении номера дома | strong_mismatch / blocked_mismatch / PASS |
+| wrong-house | strong_mismatch | blocked_mismatch | Другой номер дома | strong_mismatch / blocked_mismatch / PASS |
+| block-omitted | review | review | Корпус не подтверждён | review / review / PASS |
+| block-conflict | strong_mismatch | blocked_mismatch | Явно другой корпус | strong_mismatch / blocked_mismatch / PASS |
+| structure-exact | verified | accepted | Строение совпадает | verified / accepted / PASS |
+| structure-omitted | review | review | Строение отсутствует в карточке | review / review / PASS |
+| structure-conflict | strong_mismatch | blocked_mismatch | Явно другое строение | strong_mismatch / blocked_mismatch / PASS |
+| litera-omitted | review | review | Литера не подтверждена | review / review / PASS |
+| litera-conflict | strong_mismatch | blocked_mismatch | Явно другая литера | strong_mismatch / blocked_mismatch / PASS |
+| fraction-exact | verified | accepted | Дробь дома совпадает | verified / accepted / PASS |
+| fraction-conflict | strong_mismatch | blocked_mismatch | Другая дробь дома | strong_mismatch / blocked_mismatch / PASS |
+| range-exact | verified | accepted | Составной номер сохранён | verified / accepted / PASS |
+| range-partial | strong_mismatch | blocked_mismatch | Один конец диапазона не равен составному номеру | strong_mismatch / blocked_mismatch / PASS |
+| misplaced-flat-marker | verified | accepted | Лишний маркер квартиры не удаляет дом и корпус | verified / accepted / PASS |
+| known-typo | verified | accepted | Известная опечатка нормализуется, исходный ввод сохраняется | verified / accepted / PASS |
+| coarse-street | review | review | Карточка улицы не подтверждает дом | review / review / PASS |
+| out-of-area | verified | blocked_outside | Текстовое совпадение не разрешает координаты вне региона | verified / blocked_outside / PASS |
 
 ## Покрытие остальных этапов
 
@@ -59,7 +59,7 @@ resolver и CLI с mock YResult, исходную строку, удаление
 | Сценарий | Новая или существующая проверка |
 |---|---|
 | Точный alias, приоритет над cache, другой район/адрес, точечное удаление | `test_exact_alias_priority_and_targeted_delete` |
-| Синтетический CSV/XLSX, исходный адрес, номер заказа, пустой телефон | `test_synthetic_import_preserves_delivery_address` |
+| Синтетический CSV/XLSX, исходный адрес, номер заказа, пустой телефон | `test_synthetic_import_preserves_delivery_address` (обычный CSV — COD-113; CSV с кавычками — контроль; XLSX) |
 | OCR: З вместо 3, перенос квартиры, сохранение строки через XLSX | `test_synthetic_ocr_to_xlsx` |
 | Реальный web edit + SQLite (не mock Storage), успешное закрепление | `test_web_manual_coordinate_real_sqlite`, известный дефект COD-104 |
 | Ошибка после ручной правки не должна сохранять alias | `test_failed_manual_recompute_is_atomic`, известный дефект COD-105 |
@@ -77,15 +77,44 @@ resolver и CLI с mock YResult, исходную строку, удаление
 
 ## Baseline и запуск
 
-Исторический V1 baseline: 483 passed на Pi / CPython 3.13.14 (COD-93/94),
-до добавления этой матрицы. Это не результат текущего candidate.
-Для нового набора прогноз по анализу кода: 38 тестовых случаев, включая
-31 адресный, 4 предполагаемых адресных расхождения и два дефекта edit/alias.
-Ожидается 32 passed + 6 xfail для нового набора, но это только прогноз. Фактический результат **ещё не измерен**. Любое
-непредусмотренное расхождение — FAIL, не превращать его автоматически в xfail.
-Strict xfail разрешён только для KnownV1Gap с проверенным конкретным симптомом;
-исправление дефекта даёт XPASS (ошибка suite до удаления соответствующего mark).
-Ошибки настройки, новые падения и unexpected status не маскируются.
+### Измеренный baseline 04.12.2026
+
+Проверенные исходники: base `a61f2ece85021da2db320816a7b93daa57e796d0`, candidate
+`42f59368e71eb7ae46ca836b26548fb5e675a11a`. На base новый набор запускался из byte-identical
+overlay candidate; продуктовый код одинаков. Среда: Ubuntu ARM64, CPython
+3.13.14, pytest 9.2.0, OR-Tools 9.15.6755, pinned ARM64 dependencies, pip check PASS.
+Bubblewrap --unshare-net, Chromium offline isolation подтверждена агентом.
+
+| Запуск | PASS | FAIL | XFAIL | XPASS | Deselected | Exit |
+|---|---:|---:|---:|---:|---:|---:|
+| Новый набор (base+overlay) | 31 | 1 | 6 | 0 | 0 | 1 |
+| Новый набор (candidate) | 31 | 1 | 6 | 0 | 0 | 1 |
+| Допустимый набор base | 466 | 0 | 0 | 0 | 17 | 0 |
+| Допустимый набор candidate | 497 | 1 | 6 | 0 | 17 | 1 |
+
+Исторический результат 483 passed (COD-93/94) не является текущим полным
+прогоном. 17 legacy OCR items (14 функций) исключены из-за неподтверждённой
+обезличенности; одинаковый фильтр применён к base и candidate. Это ограничение
+покрытия, а не PASS. Не переносить старые данные в новые fixtures.
+
+Четыре адресных XFAIL перечислены в матрице выше. Ещё два подтверждённых:
+- COD-104: web coordinate edit → HTTP 400, sqlite3.ProgrammingError (другая нить).
+- COD-105: при ошибке пересчёта новый alias остаётся в SQLite.
+
+Дополнительно воспроизведён неожиданный FAIL CSV (COD-113): корректная
+однострочная запись с разделителем `;`, содержащая запятые в адресе,
+записана стандартным csv.writer (QUOTE_MINIMAL). csv.Sniffer ошибочно
+выбирает запятую, операция отклоняется в первой колонке. Это дефект
+определения разделителя, не повреждённый вход.
+
+В follow-up сохраняется исходный CSV regression, седьмой узкий strict
+xfail только на подтверждённое расхождение (неизвестный тип операции
+из-за выбранной запятой), плюс отдельный контрольный CSV с QUOTE_ALL.
+Новый набор теперь содержит 39 случаев. Предполагаемый результат после
+follow-up: 32 PASS + 7 XFAIL; допустимый полный набор 498 PASS + 7 XFAIL,
+17 deselected. Это прогноз, **повторный прогон нового HEAD обязателен**.
+Строгий xfail разрешён только для KnownV1Gap с проверенным конкретным симптомом;
+исправление дефекта даёт XPASS до удаления mark. Не маскировать иные ошибки.
 
 Запускать на точном candidate SHA в отдельном чистом checkout и отдельном
 venv с [проверенными ARM64 pins](../requirements/arm64-py313.snapshot.txt),
@@ -103,6 +132,6 @@ python -m pytest -q -rxX
 
 Сохранить exact HEAD, версии, exit codes, passed/failed/xfail/xpass и
 фактические resolver_status/route_outcome каждого case (JUnit properties),
-список конкретных xfail. Перед merge внести измеренный baseline в документ
-и Linear. Каждый новый дефект получает synthetic regression до изменения
+список конкретных xfail. Перед merge подтвердить результат follow-up на exact HEAD и записать
+результат в Linear, сохраняя первоначальный FAIL как evidence. Каждый новый дефект получает synthetic regression до изменения
 логики; после исправления снять именно его xfail и сохранить остальные.
