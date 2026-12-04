@@ -102,6 +102,11 @@ class AddressComponents:
   (например проверенная идентичность здания без корпуса). Пропуск поля
   в поисковом сниппете, title или subtitle НЕ absent. Для missing/absent
   confidence=none/supported соответственно; absent требует evidence.
+  Для known обязательны непустое value и evidence, confidence != none;
+  uncertain не допускается как единственное доказательство совпадения.
+  Для ambiguous/conflict нужны конкурирующие evidence/alternatives;
+  confidence=uncertain. Неопределённый вид NamedPlace может иметь kind=null,
+  но неизвестный различающий тип не считать совпавшим при построении ключа.
 - ambiguous/conflict: value=null, альтернативы/исходные evidence не теряются.
   Одинаковые повторные компоненты объединяются, разные значения одного
   уровня не перезаписываются последним. unknown/неизвестное значение
@@ -119,6 +124,13 @@ class AddressComponents:
   вложенный населённый пункт, не заменить его на СПб. Для явного
   Санкт-Петербурга без вложенного поселения допустимы region и settlement
   с общей evidence; это специальное правило, не общее угадывание региона.
+  Канонические kind: region — federal_city/oblast/republic/krai/autonomous_okrug/
+  autonomous_oblast, district_admin — admin_district; settlement и parent_localities —
+  city/village/settlement/urban_settlement/rural_locality либо null при неизвестном типе.
+  areas: microdistrict/territory/snt/other (other сохраняет исходный тип в evidence,
+  не является доказательством identity). street.kind — полное нормализованное
+  русское название типа по STREET_TYPES и таблице синонимов. Имена в fixtures
+  используют lowercase + ё→е; display сохраняется в evidence и original.
 - areas — упорядоченная цепочка явно указанных мкр/территорий/СНТ и других
   локальных объектов. Сохранять различия kind и name, не сводить к одному
   множеству слов. Территория/СНТ может быть основным адресным контекстом
@@ -255,7 +267,11 @@ building_key(result: ValidationResult, versions: Versions) -> BuildingKey | None
    разрешённого действия согласно новой политике; один общий override не
    превращает конфликт в verified. Подтверждение относится к конкретной
    строке, кандидату/координате и версии решения; отменяется при изменении
-   адреса, кандидата или географического контекста. Не отправлять в ORS
+   адреса, кандидата или географического контекста. Подтверждение отсутствующей
+   дополнительной детали не заменяет доказательство критичной географии/дома;
+   для coarse/ambiguous необходим выбор допустимого здания или отдельное
+   валидированное ручное решение, которое не становится auto-verified.
+   Не отправлять в ORS
    неразрешённые критичные точки. Сбор всех проблем и черновик — COD-106.
    Не изменяем смысл текущих флагов в этой спецификации.
 6. COD-109: cache интерфейс ниже. Не переиспользовать сырой provider
@@ -313,8 +329,9 @@ expected или strict XFAIL ради прохождения. В COD-98 конт
 (region, полная административная/locality/area иерархия, street type/name,
 полный house, block, building, litera) с доказанной уникальностью в
 контексте. В tuple отсутствующий элемент, который может отличать здания,
-должен иметь state=absent с доказательством либо not_applicable по
-доказанному типу адреса. Обычный missing не равен absent. Если словарь
+должен иметь state=absent с доказательством (включая неприменимость по
+доказанному типу адреса). not_applicable — relation при сравнении,
+не дополнительный state компонента. Обычный missing не равен absent. Если словарь
 не даёт доказательства уникальности, не создавать общий tuple key даже
 для красивого «город, улица, дом». Не утверждать, что все V1 verified
 результаты уже дают такое доказательство.
@@ -364,8 +381,15 @@ COD-121 не угадывать, сохранять данные. До мигр�
 - parser_cases: input, courier_zone, expected_known (плоские paths
   полей типа settlement.name или areas.0.kind), expected_states,
   required_unresolved, query_excludes, required_reasons; отсутствующие
-  assertions не означают разрешение угадывать. known values — normalized
+  assertions не означают разрешение угадывать. required_unresolved=true
+  требует сохранённого неразрешённого evidence (в unresolved либо в
+  alternatives/evidence конфликтного компонента); false — нет такого
+  обязательного assertion, не гарантия полной идентичности. known values — normalized
   comparison values, lowercase/ё→е; original всегда равен input.
+  flat_kind проверяется отдельно при наличии поля в vector. query_excludes —
+  обязательные отсутствующие подстроки без учёта регистра после render_query.
+  required_reasons — будущие parser reason codes (например misplaced_flat_marker);
+  пока не расширяют production allowlist. Paths areas.N.* адресуют элемент цепочки.
 - identity_cases: pair parser IDs либо самосодержащиеся адреса,
   evidence condition, expected relation same/distinct/unavailable.
   same/distinct при доказанной identity означает сравнение canonical
@@ -373,7 +397,10 @@ COD-121 не угадывать, сохранять данные. До мигр�
   canonical key. Не моделировать proof строкой «verified» без evidence
   в runtime; тест создаёт искусственные проверенные identities.
 - decision_cases: conditions/evidence и expected_verdict/route_gate;
-  таблица задаёт обязательные проверки после COD-101/103.
+  таблица задаёт обязательные проверки после COD-101/103. Verdict enum:
+  verified/review/rejected/ambiguous/not_found/technical_error;
+  route_gate enum: allow/hold/block/blocked_outside/blocked_invalid_coordinates.
+  hold не является допуском в ORS.
 - legacy_cases: ID всех 31 существующих COD-95 vectors, ожидаемый контракт
   берётся из исходного JSON, не дублируется. Каждый случай должен
   сохраниться в проверках migration; четыре известных strict XFAIL

@@ -411,6 +411,23 @@
       "required_unresolved": true,
       "query_excludes": [],
       "required_reasons": []
+    },
+    {
+      "id": "unmarked-locality-boundary",
+      "input": "Учебный ул Примерная д 12",
+      "courier_zone": "Зона Б",
+      "expected_known": {
+        "street.kind": "улица",
+        "house": "12"
+      },
+      "expected_states": {
+        "region": "missing"
+      },
+      "required_unresolved": false,
+      "query_excludes": [
+        "Зона Б"
+      ],
+      "required_reasons": []
     }
   ],
   "identity_cases": [
@@ -556,6 +573,32 @@
       },
       "evidence_condition": "same independently verified current GAR building ID; no conflicting components",
       "expected": "same"
+    },
+    {
+      "id": "same-name-different-region",
+      "left": {
+        "input": "Ленинградская обл, г Тестоград, ул Учебная, д 12",
+        "courier_zone": ""
+      },
+      "right": {
+        "input": "Московская обл, г Тестоград, ул Учебная, д 12",
+        "courier_zone": ""
+      },
+      "evidence_condition": "independently verified distinct region/building tuples",
+      "expected": "distinct"
+    },
+    {
+      "id": "same-house-unresolved-extra",
+      "left": {
+        "input": "Санкт-Петербург, ул Учебная, д 12, НЕРАЗОБРАНО_77",
+        "courier_zone": ""
+      },
+      "right": {
+        "input": "Санкт-Петербург, ул Учебная, д 12",
+        "courier_zone": ""
+      },
+      "evidence_condition": "left contains unresolved potential geographic discriminator; no proof of unique identity",
+      "expected": "unavailable"
     }
   ],
   "decision_cases": [
@@ -679,6 +722,34 @@
       ],
       "expected_verdict": "technical_error",
       "route_gate": "block"
+    },
+    {
+      "id": "missing-core-request",
+      "conditions": [
+        "region or settlement missing from request",
+        "candidate has matching street and house",
+        "no independent authoritative evidence"
+      ],
+      "expected_verdict": "review",
+      "route_gate": "hold"
+    },
+    {
+      "id": "intra-source-conflict",
+      "conditions": [
+        "provider title and subtitle explicitly contradict on house identity"
+      ],
+      "expected_verdict": "rejected",
+      "route_gate": "block"
+    },
+    {
+      "id": "coarse-generic-confirmation",
+      "conditions": [
+        "candidate is only a street",
+        "generic confirmation/override requested",
+        "no selected building or validated manual coordinate"
+      ],
+      "expected_verdict": "review",
+      "route_gate": "hold"
     }
   ]
 }
