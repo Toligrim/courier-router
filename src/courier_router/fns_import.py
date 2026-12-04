@@ -11,6 +11,7 @@ import sqlite3
 import xml.etree.ElementTree as ET
 
 from .address_dictionary import AddressDictionary, SCHEMA_VERSION, street_type, text_key
+from .gar_enrichment import GarSnapshot, TYPED_CONTEXT_VERSION
 
 REGIONS = {"47", "78"}
 
@@ -64,17 +65,18 @@ def build_dictionary(archive, output: Path, version: str) -> dict:
                 raise ValueError(f"Несколько актуальных родителей у объекта {oid}")
             parents[oid] = parent
 
-    streets, rejected = [], Counter()
+    streets, paths, rejected = [], [], Counter()
     for oid, row in objects.items():
         if row["level"] != 8:
             continue
-        context, seen, cursor, valid = [], {oid}, parents.get(oid), False
+        context, ancestry, seen, cursor, valid = [], [], {oid}, parents.get(oid), False
         while cursor and len(seen) < 32:
             ancestor = objects.get(cursor)
             if cursor in seen or ancestor is None or ancestor["region"] != row["region"]:
                 break
             seen.add(cursor)
             context.append(text_key(ancestor["name"]))
+            ancestry.append((cursor, ancestor["level"], ancestor["type"], ancestor["name"]))
             if ancestor["level"] == 1:
                 valid = True
                 break
@@ -84,6 +86,7 @@ def build_dictionary(archive, output: Path, version: str) -> dict:
             continue
         streets.append((oid, row["guid"], row["name"], street_type(row["type"]), row["region"],
                         json.dumps(sorted(set(context)), ensure_ascii=False)))
+        paths.append((oid, json.dumps(list(reversed(ancestry)), ensure_ascii=False, separators=(",", ":"))))
     counts = Counter(row[4] for row in streets)
     for region in REGIONS:
         if rejected[region] > max(5, counts[region] * 0.02):
@@ -95,11 +98,16 @@ def build_dictionary(archive, output: Path, version: str) -> dict:
             CREATE TABLE streets(object_id INTEGER PRIMARY KEY, guid TEXT NOT NULL, name TEXT NOT NULL,
                                  kind TEXT NOT NULL, region TEXT NOT NULL, contexts TEXT NOT NULL);
             CREATE INDEX streets_region_kind ON streets(region,kind);
+            CREATE TABLE street_paths(object_id INTEGER PRIMARY KEY REFERENCES streets(object_id),
+                                      ancestry TEXT NOT NULL);
         """)
-        con.executemany("INSERT INTO metadata VALUES(?,?)", [("version", str(version)), ("schema_version", str(SCHEMA_VERSION))])
+        con.executemany("INSERT INTO metadata VALUES(?,?)", [("version", str(version)),
+                        ("schema_version", str(SCHEMA_VERSION)), ("typed_context_version", str(TYPED_CONTEXT_VERSION))])
         con.executemany("INSERT INTO streets VALUES(?,?,?,?,?,?)", streets)
+        con.executemany("INSERT INTO street_paths VALUES(?,?)", paths)
         con.commit()
     return {"counts": dict(counts), "excluded_orphans": dict(rejected),
+            "typed_context_version": TYPED_CONTEXT_VERSION,
             "members": [{"name": m.filename, "crc32": m.CRC, "bytes": m.file_size,
                          "compressed_bytes": m.compress_size} for m in files.values()]}
 
@@ -118,8 +126,11 @@ def validate_dictionary(database: Path, previous: dict | None = None, *, min_str
             old_count = previous.get("counts", {}).get(region, 0)
             if old_count and not 0.8 <= count / old_count <= 1.25:
                 raise ValueError(f"Необычное изменение количества улиц региона {region}")
-    snapshot = AddressDictionary(database)
-    return {"counts": counts, "version": snapshot.version}
+    version = AddressDictionary(database).version
+    # Old schema-1 releases remain usable for legacy readers and rollback.
+    # When typed context is advertised, validate every path before publication.
+    GarSnapshot.from_database(database)
+    return {"counts": counts, "version": version}
 
 
 def validate_canaries(database: Path) -> None:

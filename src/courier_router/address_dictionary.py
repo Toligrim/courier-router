@@ -172,20 +172,7 @@ class AddressDictionary:
 
     @classmethod
     def open_current(cls, root: str | Path) -> AddressDictionary | None:
-        root = Path(root)
-        # The updater holds this lock exclusively only during publication/retention.
-        # Readers release it once the snapshot has been loaded into memory.
-        import fcntl
-        if not root.exists():
-            return None
-        with (root / ".publish.lock").open("a+") as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH)
-            path = root / "current" / "streets.sqlite"
-            if (root / "current").is_symlink() and not path.exists():
-                raise ValueError("Активный адресный справочник повреждён")
-            if not path.exists():
-                return None
-            return cls(path)
+        return load_current_snapshot(root, cls)
 
     def normalize(self, address: str) -> Normalization:
         result = Normalization(address, address, dictionary_version=self.version)
@@ -248,3 +235,20 @@ class AddressDictionary:
         result.original_street = address[part.start:part.end]
         result.corrected_street = replacement
         return result
+
+
+def load_current_snapshot(root: str | Path, loader):
+    root = Path(root)
+    # The updater holds this lock exclusively only during publication/retention.
+    # Readers release it once the snapshot has been loaded into memory.
+    import fcntl
+    if not root.exists():
+        return None
+    with (root / ".publish.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        path = root / "current" / "streets.sqlite"
+        if (root / "current").is_symlink() and not path.exists():
+            raise ValueError("Активный адресный справочник повреждён")
+        if not path.exists():
+            return None
+        return loader(path)
