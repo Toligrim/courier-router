@@ -316,9 +316,38 @@ correct/wrong_proposal/missed/safe_abstention. Это измерение street 
 не accuracy маршрута. Дополнительно — совместимость flat snapshot,
 immutability, pinning/rotation, rollback к старому формату, отказ
 публиковать повреждённые typed paths. Старые тесты и strict XFAIL
-не изменены. Прогноз 34 новых теста, 640 PASS/7 XFAIL/17 deselected full;
-не выдавать за фактические результаты до offline прогона exact HEAD.
-Запросить read-only метаданные текущего DEV/доступного production GAR
-без копирования БД/секретов или обновления. Если снимка/локального
-архива нет — явно зафиксировать, не подменять историческим замером.
-Live provider, интеграция и performance gates остаются COD-115.
+не изменены.
+
+Фактический offline-прогон 04.12.2026 на exact SHA
+`b74dd625c6c30dee2bb81dad39cf5c8a7509b597`: 34 PASS COD-100,
+42 PASS dictionary/FNS, 27 PASS/4 XFAIL COD-95 address contract,
+640 PASS/7 XFAIL/17 deselected full, 0 FAIL/XPASS, compileall и pip
+check PASS, все exits 0. ARM64 CPython 3.13.14, 39 third-party pins,
+Bubblewrap --unshare-net по отчёту агента. xunit1 JUnit, один известный
+Starlette/httpx warning в каждом из двух regression runs. Независимо
+пересчитаны JUnit, 12 SHA-256 артефактов (для трёх текстовых файлов
+восстановлен завершающий перевод строки, который connector убрал),
+SHA-256 всех 6 изменённых файлов и версии 39 пакетов.
+
+| Street evidence (27 synthetic cases) | correct | wrong proposal | missed | safe abstention |
+|---|---:|---:|---:|---:|
+| V1 | 6 | 3 | 4 | 14 |
+| V2 | 10 | 0 | 0 | 17 |
+
+Проверены совместимость flat snapshot, immutable pinning, rotation,
+rollback и отказ публикации трёх повреждённых typed paths. Не считать
+синтетический результат точностью домов/маршрутов. Независимого
+повторного pytest на Pi не было.
+
+Read-only inventory 04.12.2026: DEV unit active/running по отчёту,
+ExecStart из V1 release `72a36c60dd53c9059935e97fe04fe660ff437223`.
+Эффективный ADDRESS_DICTIONARY_DIR и текущий снимок UNKNOWN:
+permission denied к EnvironmentFile, process env и service data.
+Production не проверялся. Наличие локального официального архива,
+реальные размеры typed snapshot/AS_HOUSES и стоимость импорта UNKNOWN.
+Отсутствие снимка не установлено. Для завершения инвентаризации
+нужен авторизованный read-only доступ к безопасным агрегатам; не
+ослаблять права и не выводить секреты. Не активировать обновлённый
+импорт на DEV/production до проверки реального GAR snapshot/архива
+и отдельного согласования. 17 OCR cases остаются COD-113; live
+provider, интеграция и performance gates — COD-115.
