@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Courier Router safe geocoding diagnostics",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "request_id",
+    "run_id",
+    "complete",
+    "stops"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "request_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "complete": {
+      "type": "boolean"
+    },
+    "stops": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source_row",
+          "outcome",
+          "reason_codes"
+        ],
+        "properties": {
+          "source_row": {
+            "type": "integer"
+          },
+          "outcome": {
+            "enum": [
+              "accepted",
+              "review",
+              "rejected",
+              "not_found",
+              "technical_error",
+              "not_attempted"
+            ]
+          },
+          "reason_codes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z_]+$"
+            },
+            "uniqueItems": true
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolver_status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolver_version": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "normalizer_version": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "extractor_version": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "dictionary_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "normalization_status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "candidate_count": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "score": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "confidence": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "precision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "redacted": {
+            "const": "[REDACTED]"
+          }
+        }
+      }
+    }
+  }
+}

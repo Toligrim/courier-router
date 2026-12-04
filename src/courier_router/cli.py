@@ -14,7 +14,8 @@ from .report import itinerary_text, route_json
 from .routing import ORSRouter, OSRMRouter, RETRYABLE_ROUTING_STATUS
 from .storage import Storage
 from .address_dictionary import AddressDictionary, NORMALIZER_VERSION
-from .diagnostics import configure_logging, log_event, stage
+from .diagnostics import (configure_logging, log_event, log_context, stage, correlation,
+                          error_reason, reason_codes, safe_fields, write_diagnostic_report)
 from .errors import GeocodingError, TableError
 
 
@@ -83,6 +84,7 @@ def route_geometry(router, coords):
         f"Не удалось получить дорожную геометрию ({detail}); на карте показаны "
         "прямые линии между точками. Порядок и ETA рассчитаны по дорожной матрице."
     )
+    log_event("routing.geometry.fallback", stage_code="geometry_error")
     return list(coords), warning
 
 
@@ -200,7 +202,60 @@ def _forget_rejected_yandex(store, geo):
     store.con.commit()
 
 
-def geocode_stops(c, stops, store, allow_low_confidence=False, *, geocoder=None):
+def _stop_diagnostic(s, source, outcome, extra_reason=None, *, geocoder=None):
+    geo = getattr(s, "geo", None)
+    resolver = _resolver_meta(geo)
+    normalization = resolver.get("normalization")
+    if not isinstance(normalization, dict):
+        normalization = {}
+    # Some pre-existing cache entries have no component-level evidence.
+    reasons = reason_codes(resolver.get("reasons", []))
+    if geo is not None and not reasons and source != "alias":
+        reasons.append("legacy_evidence_unavailable")
+    if source:
+        reasons.append("alias_hit" if source == "alias" else "final_cache_hit" if source == "cache"
+                       else "cache_refresh" if source.endswith(":cache-refresh") else "provider_result")
+    status = normalization.get("status")
+    if status:
+        reasons.append("normalization_" + status)
+    if extra_reason:
+        reasons.append(extra_reason)
+    if geo is not None and outcome in {"accepted", "review"}:
+        if geo.confidence < 0.90:
+            reasons.append("low_confidence")
+        if geo.precision not in {"exact", "nearest_house", "house", "number", "verified"}:
+            reasons.append("coarse_precision")
+        if not (58.2 <= geo.lat <= 61.7 and 26.5 <= geo.lon <= 36.5):
+            reasons.append("outside_expected_area")
+        if resolver.get("status") == "strong_mismatch" or "outside_expected_area" in reasons:
+            reasons.append("override_allowed")
+    candidates = resolver.get("candidates")
+    return safe_fields({
+        "source_row": s.source_row, "source": source, "outcome": outcome,
+        "provider": getattr(geo, "provider", None),
+        "resolver_status": resolver.get("status"),
+        "resolver_version": resolver.get("version"),
+        "normalizer_version": resolver.get("normalizer_version"),
+        "dictionary_version": resolver.get("dictionary_version"),
+        # Current raw-cache policy version, not a claim about a legacy final-cache card.
+        "extractor_version": _YANDEX_EXTRACTOR_VERSION if isinstance(geocoder, YandexMapsGeocoder) else None,
+        "normalization_status": status,
+        "candidate_count": len(candidates) if isinstance(candidates, list) else None,
+        "score": resolver.get("score"),
+        "confidence": getattr(geo, "confidence", None),
+        "precision": getattr(geo, "precision", None),
+        "reason_codes": reasons,
+    })
+
+
+def _record_stop(rows, s, source, outcome, reason=None, *, geocoder=None):
+    item = _stop_diagnostic(s, source, outcome, reason, geocoder=geocoder)
+    if rows is not None:
+        rows[s.source_row] = item
+    log_event("geocoder.stop.diagnostic", **item)
+
+
+def geocode_stops(c, stops, store, allow_low_confidence=False, *, geocoder=None, diagnostic_rows=None):
     g = geocoder if geocoder is not None else get_geocoder(c)
     report = []
     get_alias = getattr(store, "get_alias", None)
@@ -213,107 +268,125 @@ def geocode_stops(c, stops, store, allow_low_confidence=False, *, geocoder=None)
         ]
         g.prefetch(pending)
     for s in stops:
-        log_event("geocoder.stop.started", source_row=s.source_row)
-        alias = get_alias(s.address_raw, s.district) if get_alias else None
-        cached = store.get_geocode(s.address_raw, s.district)
-        cache_valid = _cache_matches_geocoder(c, cached, g)
-        if alias is not None:
-            s.geo = alias
-            source = "alias"
-        elif cached and cache_valid:
-            s.geo = cached
-            source = "cache"
-        else:
-            try:
-                s.geo = g.geocode(s.address_raw, s.district)
-                source = c.geocoder if not cached else f"{c.geocoder}:cache-refresh"
-            except Exception as first:
-                fallback = None
-                if c.geocoder != "yandex" and getattr(c, "yandex_crosscheck", False):
-                    fallback = _yandex_geopoint(c, store, s.address_raw)
-                if fallback is not None:
-                    s.geo = fallback
-                    _flag_coord(s, "Координата с Яндекс Карт (адреса нет в базе DaData) — проверьте на карте.")
-                    source = "yandex_fallback"
-                elif c.llm_provider == "none":
-                    raise RuntimeError(f"Строка {s.source_row}, адрес {_yandex_query(s.address_raw)!r}: {first}") from first
-                else:
-                    cleaned = maybe_llm_clean(c, s.address_raw, s.district)
-                    s.geo = g.geocode(cleaned, s.district)
-                    s.warnings.append("Адрес потребовал LLM-нормализацию")
-                    source = f"{c.geocoder}+{c.llm_provider}"
-
-        resolver = _resolver_meta(s.geo)
-        resolver_status = resolver.get("status")
-        if resolver_status == "strong_mismatch":
-            candidate_values = [x.get("value") for x in resolver.get("candidates", []) if x.get("value")]
-            hint = f" Лучшие варианты: {'; '.join(candidate_values[:3])}" if candidate_values else ""
-            s.warnings.append("Сильное расхождение исходного и найденного адреса")
-            if not allow_low_confidence:
-                _forget_rejected_yandex(store, s.geo)
-                found_address = resolver.get("yandex_title") or s.geo.normalized_address
-                raise RuntimeError(
-                    f"Строка {s.source_row}: найденный адрес сильно расходится с исходным. "
-                    f"Исходный: {_yandex_query(s.address_raw)!r}. Найдено: {found_address!r}.{hint}"
-                )
-
-        outside_expected_area = not (58.2 <= s.geo.lat <= 61.7 and 26.5 <= s.geo.lon <= 36.5)
-        if outside_expected_area:
-            s.warnings.append("Координата находится вне ожидаемой зоны СПб/Ленобласти")
-            if not allow_low_confidence:
-                _forget_rejected_yandex(store, s.geo)
-                raise RuntimeError(
-                    f"Строка {s.source_row}: геокодер вернул точку вне СПб/Ленобласти: "
-                    f"{s.geo.lat}, {s.geo.lon}"
-                )
-
-        # resolver_status == "review" при точном доме и высокой уверенности — это лишь
-        # «несколько похожих подсказок», координата надёжная: не показываем ничего.
-        house_level = s.geo.precision in {"exact", "nearest_house", "house", "number", "verified"}
-        coarse = not house_level
-        requires_review = (s.geo.confidence < 0.90 or coarse or resolver_status == "strong_mismatch")
-        if requires_review and getattr(s, "coord_status", "ok") != "review":
-            if coarse:
-                level = {"street": "улицы", "settlement": "посёлка",
-                         "city": "города"}.get(s.geo.precision, "района")
-                _flag_coord(s, f"Адрес найден только до {level} — проверьте номер дома на карте.")
+        source = None
+        failure_reason = None
+        try:
+            log_event("geocoder.stop.started", source_row=s.source_row)
+            alias = get_alias(s.address_raw, s.district) if get_alias else None
+            cached = store.get_geocode(s.address_raw, s.district)
+            cache_valid = _cache_matches_geocoder(c, cached, g)
+            if alias is not None:
+                s.geo = alias
+                source = "alias"
+            elif cached and cache_valid:
+                s.geo = cached
+                source = "cache"
             else:
-                _flag_coord(s, "Дом не подтверждён — проверьте на карте.")
+                try:
+                    s.geo = g.geocode(s.address_raw, s.district)
+                    source = c.geocoder if not cached else f"{c.geocoder}:cache-refresh"
+                except Exception as first:
+                    fallback = None
+                    if c.geocoder != "yandex" and getattr(c, "yandex_crosscheck", False):
+                        fallback = _yandex_geopoint(c, store, s.address_raw)
+                    if fallback is not None:
+                        s.geo = fallback
+                        _flag_coord(s, "Координата с Яндекс Карт (адреса нет в базе DaData) — проверьте на карте.")
+                        source = "yandex_fallback"
+                    elif c.llm_provider == "none":
+                        raise RuntimeError(f"Строка {s.source_row}, адрес {_yandex_query(s.address_raw)!r}: {first}") from first
+                    else:
+                        cleaned = maybe_llm_clean(c, s.address_raw, s.district)
+                        s.geo = g.geocode(cleaned, s.district)
+                        s.warnings.append("Адрес потребовал LLM-нормализацию")
+                        source = f"{c.geocoder}+{c.llm_provider}"
 
-        # Cache only after all blocking validation has passed. This prevents a failed
-        # route build from poisoning subsequent runs with the rejected coordinate.
-        if not cache_valid:
-            store.put_geocode(s.address_raw, s.district, s.geo)
+            resolver = _resolver_meta(s.geo)
+            resolver_status = resolver.get("status")
+            if resolver_status == "strong_mismatch":
+                candidate_values = [x.get("value") for x in resolver.get("candidates", []) if x.get("value")]
+                hint = f" Лучшие варианты: {'; '.join(candidate_values[:3])}" if candidate_values else ""
+                s.warnings.append("Сильное расхождение исходного и найденного адреса")
+                if not allow_low_confidence:
+                    failure_reason = "strong_mismatch"
+                    _forget_rejected_yandex(store, s.geo)
+                    found_address = resolver.get("yandex_title") or s.geo.normalized_address
+                    raise RuntimeError(
+                        f"Строка {s.source_row}: найденный адрес сильно расходится с исходным. "
+                        f"Исходный: {_yandex_query(s.address_raw)!r}. Найдено: {found_address!r}.{hint}"
+                    )
 
-        log_event("geocoder.stop.completed", source_row=s.source_row, source=source,
-                  precision=s.geo.precision, confidence=s.geo.confidence, resolver_status=resolver_status)
+            outside_expected_area = not (58.2 <= s.geo.lat <= 61.7 and 26.5 <= s.geo.lon <= 36.5)
+            if outside_expected_area:
+                s.warnings.append("Координата находится вне ожидаемой зоны СПб/Ленобласти")
+                if not allow_low_confidence:
+                    failure_reason = "outside_expected_area"
+                    _forget_rejected_yandex(store, s.geo)
+                    raise RuntimeError(
+                        f"Строка {s.source_row}: геокодер вернул точку вне СПб/Ленобласти: "
+                        f"{s.geo.lat}, {s.geo.lon}"
+                    )
 
-        provider = str(getattr(s.geo, "provider", ""))
-        report.append({
-            "row": s.source_row, "order_no": s.order_no, "raw": s.address_raw,
-            "normalized": s.geo.normalized_address, "lat": s.geo.lat, "lon": s.geo.lon,
-            "precision": s.geo.precision, "confidence": s.geo.confidence, "source": source,
-            "requires_review": requires_review,
-            "outside_expected_area": outside_expected_area,
-            "resolver_status": resolver_status,
-            "resolver_version": resolver.get("version"),
-            "dictionary_version": resolver.get("dictionary_version"),
-            "normalization": resolver.get("normalization"),
-            "resolver_score": resolver.get("score"),
-            "resolver_reasons": resolver.get("reasons", []),
-            "resolver_query": resolver.get("query"),
-            "resolver_candidates": resolver.get("candidates", []),
-            "dadata_lat": s.geo.lat if provider.startswith("dadata") else None,
-            "dadata_lon": s.geo.lon if provider.startswith("dadata") else None,
-            "yandex_lat": s.geo.lat if provider == "yandex_maps" else None,
-            "yandex_lon": s.geo.lon if provider == "yandex_maps" else None, "delta_m": None,
-            "coord_source": (source if source in {"yandex_fallback", "alias"}
-                             else "yandex" if c.geocoder == "yandex" else c.geocoder),
-            "coord_status": getattr(s, "coord_status", "ok"), "coord_note": getattr(s, "coord_note", ""),
-        })
+            # resolver_status == "review" при точном доме и высокой уверенности — это лишь
+            # «несколько похожих подсказок», координата надёжная: не показываем ничего.
+            house_level = s.geo.precision in {"exact", "nearest_house", "house", "number", "verified"}
+            coarse = not house_level
+            requires_review = (s.geo.confidence < 0.90 or coarse or resolver_status == "strong_mismatch")
+            if requires_review and getattr(s, "coord_status", "ok") != "review":
+                if coarse:
+                    level = {"street": "улицы", "settlement": "посёлка",
+                             "city": "города"}.get(s.geo.precision, "района")
+                    _flag_coord(s, f"Адрес найден только до {level} — проверьте номер дома на карте.")
+                else:
+                    _flag_coord(s, "Дом не подтверждён — проверьте на карте.")
+
+            # Cache only after all blocking validation has passed. This prevents a failed
+            # route build from poisoning subsequent runs with the rejected coordinate.
+            if not cache_valid:
+                store.put_geocode(s.address_raw, s.district, s.geo)
+
+            log_event("geocoder.stop.completed", source_row=s.source_row, source=source,
+                      precision=s.geo.precision, confidence=s.geo.confidence, resolver_status=resolver_status)
+
+            provider = str(getattr(s.geo, "provider", ""))
+            report.append({
+                "row": s.source_row, "order_no": s.order_no, "raw": s.address_raw,
+                "normalized": s.geo.normalized_address, "lat": s.geo.lat, "lon": s.geo.lon,
+                "precision": s.geo.precision, "confidence": s.geo.confidence, "source": source,
+                "requires_review": requires_review,
+                "outside_expected_area": outside_expected_area,
+                "resolver_status": resolver_status,
+                "resolver_version": resolver.get("version"),
+                "dictionary_version": resolver.get("dictionary_version"),
+                "normalization": resolver.get("normalization"),
+                "resolver_score": resolver.get("score"),
+                "resolver_reasons": resolver.get("reasons", []),
+                "resolver_query": resolver.get("query"),
+                "resolver_candidates": resolver.get("candidates", []),
+                "dadata_lat": s.geo.lat if provider.startswith("dadata") else None,
+                "dadata_lon": s.geo.lon if provider.startswith("dadata") else None,
+                "yandex_lat": s.geo.lat if provider == "yandex_maps" else None,
+                "yandex_lon": s.geo.lon if provider == "yandex_maps" else None, "delta_m": None,
+                "coord_source": (source if source in {"yandex_fallback", "alias"}
+                                 else "yandex" if c.geocoder == "yandex" else c.geocoder),
+                "coord_status": getattr(s, "coord_status", "ok"), "coord_note": getattr(s, "coord_note", ""),
+            })
+        except Exception as exc:
+            reason = failure_reason or error_reason(exc)
+            outcome = ("rejected" if failure_reason else "not_found" if reason == "not_found"
+                       else "technical_error")
+            _record_stop(diagnostic_rows, s, source, outcome, reason, geocoder=g)
+            raise
+        else:
+            _record_stop(diagnostic_rows, s, source, "review" if requires_review else "accepted",
+                         geocoder=g)
 
     if c.geocoder != "yandex" and getattr(c, "yandex_crosscheck", False):
         _yandex_crosscheck(c, stops, report, store)
+        if diagnostic_rows is not None:
+            for s, row in zip(stops, report):
+                _record_stop(diagnostic_rows, s, row["source"],
+                             "review" if row["requires_review"] else "accepted", geocoder=g)
     return report
 
 
@@ -376,13 +449,17 @@ def _yandex_lookup_cached(c, store, jobs, retry_misses=False):
         if (row is None or row[7] != _YANDEX_EXTRACTOR_VERSION
                 or (retry_misses and not row[6])):
             todo.append((key, query, near, ck))
-            log_event("geocoder.cache.miss", query=query)
+            reason = ("raw_cache_miss" if row is None else "raw_cache_stale"
+                      if row[7] != _YANDEX_EXTRACTOR_VERSION else "raw_cache_retry_miss")
+            log_event("geocoder.cache.miss", reason=reason, extractor_version=_YANDEX_EXTRACTOR_VERSION)
         elif not row[6]:
             result[key] = None
-            log_event("geocoder.cache.hit", query=query, found=False)
+            log_event("geocoder.cache.hit", reason="raw_cache_hit", found=False,
+                      extractor_version=_YANDEX_EXTRACTOR_VERSION)
         else:
             result[key] = ym.YResult(row[0], row[1], row[2] or "", row[3] or "", row[4] or "", bool(row[5]))
-            log_event("geocoder.cache.hit", query=query, found=True)
+            log_event("geocoder.cache.hit", reason="raw_cache_hit", found=True,
+                      extractor_version=_YANDEX_EXTRACTOR_VERSION)
     if todo:
         fresh = ym.lookup_batch([(k, q, n) for k, q, n, _ in todo])
         for key, query, near, ck in todo:
@@ -448,7 +525,7 @@ def _yandex_crosscheck(c, stops, report, store):
     try:
         found = _yandex_lookup_cached(c, store, jobs)
     except ym.Unavailable as e:
-        print(f"  !! Яндекс-сверка недоступна: {e}", file=sys.stderr)
+        log_event("geocoder.crosscheck.unavailable", reason=error_reason(e))
         return
 
     warn_m = c.yandex_xcheck_warn_m
@@ -479,26 +556,61 @@ def _yandex_crosscheck(c, stops, report, store):
         s.geo.lat, s.geo.lon = y.lat, y.lon
         r["lat"], r["lon"], r["coord_source"] = y.lat, y.lon, "yandex_crosscheck"
         _flag_coord(s, "Координата с Яндекс Карт — проверьте адрес на карте.", r)
-        print(f"  ↳ строка {s.source_row}: Δ {delta:.0f} м → координаты Яндекса {y.lat:.6f},{y.lon:.6f}")
+        log_event("geocoder.crosscheck.selected", source_row=s.source_row, source="yandex_crosscheck")
 
 
 def cmd_plan(args):
-    c = Config()
-    store = Storage(c.db_path)
-    with stage("parse", file_type=Path(args.xlsx).suffix.lower()):
-        try:
-            stops = read_table(args.xlsx, c.default_service_min)
-        except ValueError as exc:
-            raise TableError(str(exc)) from exc
-        log_event("table.parsed", stop_count=len(stops))
-    with stage("geocode", provider=c.geocoder):
-        g = get_geocoder(c)
-        report = geocode_stops(c, stops, store, allow_low_confidence=args.allow_low_confidence, geocoder=g)
-        d = depot(c, g)
+    with log_context(**correlation()):
+        return _cmd_plan(args)
 
+
+def _cmd_plan(args):
+    c = Config()
+    out = Path(args.output)
+    out.mkdir(parents=True, exist_ok=True)
+    safe_path = out / "geocoding-diagnostics.json"
+    diagnostic_rows = {}
+    complete = False
+    store = Storage(c.db_path)
+    try:
+        with stage("parse", file_type=Path(args.xlsx).suffix.lower()):
+            try:
+                stops = read_table(args.xlsx, c.default_service_min)
+            except ValueError as exc:
+                raise TableError(str(exc)) from exc
+            diagnostic_rows = {s.source_row: {"source_row": s.source_row,
+                               "outcome": "not_attempted", "reason_codes": ["not_attempted"]}
+                               for s in stops}
+            log_event("table.parsed", stop_count=len(stops))
+        with stage("geocode", provider=c.geocoder):
+            g = get_geocoder(c)
+            report = geocode_stops(c, stops, store, allow_low_confidence=args.allow_low_confidence,
+                                   geocoder=g, diagnostic_rows=diagnostic_rows)
+            complete = True
+    except Exception:
+        # Preserve the original exception if saving a failed attempt also fails.
+        try:
+            write_diagnostic_report(safe_path, diagnostic_rows.values(), complete=False)
+        except Exception:
+            log_event("diagnostics.report.failed", level=40, exc_info=True, stage_code="diagnostics_error")
+        raise
+    else:
+        with stage("diagnostics"):
+            write_diagnostic_report(safe_path, diagnostic_rows.values(), complete=complete)
+            # Original private report remains compatible with V1 consumers.
+            (out/"geocoding-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    finally:
+        if not complete or sys.exc_info()[0] is not None:
+            store.con.close()
+
+    try:
+        with stage("depot", provider=c.geocoder):
+            d = depot(c, g)
+    finally:
+        store.con.close()
     coords = [(d.lat,d.lon)] + [(s.geo.lat,s.geo.lon) for s in stops]
-    router = get_router(c)
     with stage("routing_matrix", provider=c.router, point_count=len(coords)):
+        router = get_router(c)
         durations, distances = router.matrix(coords)
     with stage("optimization", stop_count=len(stops)):
         sol = solve_single_vehicle(
@@ -506,11 +618,9 @@ def cmd_plan(args):
             end_mode=args.end, time_limit_sec=c.solver_time_limit_sec
         )
         log_event("solver.completed", feasible=sol.feasible)
-    out = Path(args.output)
-    out.mkdir(parents=True, exist_ok=True)
-    (out/"geocoding-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
     if not sol.feasible:
+        log_event("solver.infeasible", level=40, stage_code="solver_error", reason="solver_infeasible")
         (out/"route.json").write_text(json.dumps({"feasible":False,"warnings":sol.warnings}, ensure_ascii=False, indent=2), encoding="utf-8")
         raise RuntimeError("Solver не нашёл допустимый маршрут. См. route.json")
 
@@ -533,7 +643,7 @@ def cmd_plan(args):
     with stage("render_map"):
         render_map(out/"route.png", (d.lat,d.lon), markers, geometry, c.tile_url, c.tile_user_agent)
 
-    log_event("route.artifacts.saved", stop_count=len(stops), output_id=out.name)
+    log_event("route.artifacts.saved", stop_count=len(stops))
     if not getattr(args, "quiet", False):
         print(text)
         print(f"\nГотово: {out.resolve()}")
@@ -731,7 +841,7 @@ def main():
         return 130
     except Exception as e:
         log_event("cli.failed", level=40, exc_info=True)
-        print(f"ERROR: {e}", file=sys.stderr)
+        print("ERROR: маршрут не построен; см. структурированные события диагностики.", file=sys.stderr)
         return 2
 
 

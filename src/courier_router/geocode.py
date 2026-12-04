@@ -547,8 +547,9 @@ class YandexMapsGeocoder:
             self._normalizations[address] = (self.dictionary.normalize(prepared) if self.dictionary
                                              else Normalization(prepared, prepared, status="unavailable"))
             normalization = self._normalizations[address]
-            log_event("address.normalized", query=normalization.query, status=normalization.status,
-                      dictionary_version=self.dictionary_version)
+            log_event("address.normalized", normalization_status=normalization.status,
+                      dictionary_version=self.dictionary_version, resolver_version=RESOLVER_VERSION,
+                      normalizer_version=NORMALIZER_VERSION)
         return self._normalizations[address]
 
     def query(self, address: str, district: str = "") -> str:
@@ -575,21 +576,43 @@ class YandexMapsGeocoder:
         score = ym._match_score(query, y.title, y.subtitle)
         house = ym._house_num(query)
         found_house = ym._house_num(y.title) or ym._house_num(y.subtitle)
-        mismatch = street_conflict(query, y.title) or score < 0.55 or (
+        reasons = ["candidate_selected"]
+        street_mismatch = street_conflict(query, y.title)
+        house_mismatch = (
             house is not None and found_house is not None
             and house != found_house and not _same_house_number(house, found_house)
         )
+        mismatch = street_mismatch or score < 0.55 or house_mismatch
+        if street_mismatch:
+            reasons.append("street_conflict")
+        else:
+            tokens = ym._street_tokens(query)
+            candidate_tokens = set(ym._norm(f"{y.title} {y.subtitle}").split())
+            reasons.append("street_match" if tokens and tokens <= candidate_tokens
+                           else "street_tokens_incomplete")
+        if score < 0.55:
+            reasons.append("low_match_score")
+        if house is None or found_house is None:
+            reasons.append("house_missing")
+        elif house_mismatch:
+            reasons.append("house_mismatch")
+        elif house == found_house:
+            reasons.append("house_match")
+        else:
+            reasons.append("house_letter_diff")
         incomplete = False
-        for pattern in (
-            r"(?:\b|\d)\s*(?:к|корп(?:ус)?)\.?\s*(\d+[а-яa-z]?)\b",
-            r"(?:\b|\d)\s*стр(?:оение)?\.?\s*(\d+[а-яa-z]?)\b",
-            r"\bлит(?:ера)?[.\s]+([а-яa-z0-9]+)\b",
+        for component, pattern in (
+            ("block", r"(?:\b|\d)\s*(?:к|корп(?:ус)?)\.?\s*(\d+[а-яa-z]?)\b"),
+            ("structure", r"(?:\b|\d)\s*стр(?:оение)?\.?\s*(\d+[а-яa-z]?)\b"),
+            ("litera", r"\bлит(?:ера)?[.\s]+([а-яa-z0-9]+)\b"),
         ):
             requested = re.search(pattern, query, re.I)
             found = re.search(pattern, y.title, re.I)
             if requested:
                 incomplete |= found is None
-                mismatch |= found is not None and requested.group(1).lower() != found.group(1).lower()
+                conflict = found is not None and requested.group(1).lower() != found.group(1).lower()
+                mismatch |= conflict
+                reasons.append(component + ("_missing" if found is None else "_mismatch" if conflict else "_match"))
 
         # Check locality as written in the address, excluding the courier's
         # district column. Several towns in the region share street/house names.
@@ -605,6 +628,7 @@ class YandexMapsGeocoder:
             }
             if locality_words - hay:
                 mismatch = True
+                reasons.append("prefix_locality_tokens_missing")
         for part in self.normalization(address).query.split(","):
             explicit_locality = re.match(
                 r"\s*(?:г|город|деревня|дер|пос[её]лок|пос|село|д)\.?\s+[а-яa-z]", part, re.I,
@@ -623,9 +647,19 @@ class YandexMapsGeocoder:
             territory = re.match(r"\s*(?:тер|территория)\.?(?:\s|$)", part, re.I)
             if territory or re.search(r"обл|район|р-н", part, re.I):
                 incomplete |= missing
+                if missing:
+                    reasons.append("administrative_tokens_missing")
             else:
                 mismatch |= missing
+                if missing:
+                    reasons.append("locality_tokens_missing")
+                elif words:
+                    reasons.append("locality_match")
 
+        if not y.is_house:
+            reasons.append("candidate_not_house")
+        if score < 1.0:
+            reasons.append("candidate_score_below_verified")
         confirmed = y.is_house and not mismatch and not incomplete and score >= 1.0 and found_house is not None
         return GeoPoint(
             lat=y.lat, lon=y.lon, provider="yandex_maps", normalized_address=address,
@@ -639,6 +673,7 @@ class YandexMapsGeocoder:
                 "status": "strong_mismatch" if mismatch else "verified" if confirmed else "review",
                 "source": "yandex_maps", "primary": True, "query": query, "score": score,
                 "yandex_title": y.title, "yandex_subtitle": y.subtitle,
+                "reasons": list(dict.fromkeys(reasons)),
                 "candidates": [{"value": y.title}],
             }},
         )

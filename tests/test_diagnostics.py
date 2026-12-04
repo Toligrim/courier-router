@@ -32,7 +32,9 @@ def test_json_log_persists_context_and_traceback(diagnostics_logger, tmp_path):
     assert failed["request_id"] == "req123" and failed["run_id"] == "run123"
     assert failed["stage"] == "geocoding" and failed["source_row"] == 5
     assert failed["elapsed_ms"] >= 0
-    assert "ValueError: provider failed" in failed["traceback"]
+    assert failed["error_type"] == "ValueError"
+    assert "ValueError" in failed["traceback"]
+    assert "provider failed" not in path.read_text()
     assert failed["timestamp"].endswith("Z")
     assert path.stat().st_mode & 0o777 == 0o600
 

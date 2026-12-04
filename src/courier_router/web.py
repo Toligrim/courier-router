@@ -2513,7 +2513,17 @@ def create_app(session_secret: str | None = None) -> FastAPI:
             except Exception as exc:
                 log_event("route.build.failed", level=40, exc_info=True)
                 if suffix == ".pdf":
-                    shutil.rmtree(folder, ignore_errors=True)
+                    diagnostic = folder / "geocoding-diagnostics.json"
+                    if diagnostic.is_file():
+                        for child in folder.iterdir():
+                            if child == diagnostic:
+                                continue
+                            if child.is_dir() and not child.is_symlink():
+                                shutil.rmtree(child, ignore_errors=True)
+                            else:
+                                child.unlink(missing_ok=True)
+                    else:
+                        shutil.rmtree(folder, ignore_errors=True)
                 return HTMLResponse(_home_page(user, f"{user_error(exc)}\nНомер ошибки: {request.state.request_id}"), status_code=400)
             log_event("route.build.completed")
             return RedirectResponse(f"/routes/{run_id}", status_code=303)

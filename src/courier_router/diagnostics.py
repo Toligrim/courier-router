@@ -6,6 +6,11 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
 import logging
+import math
+import tempfile
+from uuid import uuid4
+import httpx
+from .errors import GeocodingError
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
@@ -18,38 +23,144 @@ from urllib.parse import urlsplit, urlunsplit
 
 _context: ContextVar[dict] = ContextVar("diagnostic_context", default={})
 _logger = logging.getLogger("courier_router")
-_SECRET_KEY = re.compile(r"password|passwd|secret|token|api[_-]?key|authorization|cookie", re.I)
-_SECRET_HEADER = re.compile(
-    r"(?i)(\b(?:authorization|(?:set-)?cookie)[\"']?\s*[=:]\s*)"
-    r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\r\n]+)"
-)
-_SECRET_PAIR = re.compile(
-    r"(?i)(\b[\w-]*(?:password|passwd|secret|token|api[_-]?key)[\w-]*[\"']?\s*[=:]\s*)"
-    r"(?:\"[^\"\n]*\"|'[^'\n]*'|(?:Bearer\s+)?[^\s&\"'<>;,}]+)"
-)
+
+# Only structured, non-content fields may cross the diagnostics boundary.
+# Never add free-form provider text, input values, file names, URLs or coordinates.
+REASON_CODES = frozenset("""
+    city_match city_mismatch region_match region_mismatch locality_match locality_mismatch
+    street_match street_fuzzy_match street_mismatch street_conflict street_tokens_incomplete
+    house_match house_letter_diff house_mismatch house_missing block_match block_mismatch
+    block_missing structure_match structure_mismatch structure_missing litera_match litera_missing
+    litera_mismatch coordinates_missing low_match_score prefix_locality_tokens_missing
+    locality_tokens_missing administrative_tokens_missing candidate_selected candidate_not_house
+    candidate_score_below_verified legacy_evidence_unavailable final_cache_hit alias_hit
+    provider_result cache_refresh raw_cache_hit raw_cache_miss raw_cache_stale raw_cache_retry_miss
+    not_attempted not_found timeout unavailable blocked extraction technical_error
+    strong_mismatch outside_expected_area override_allowed low_confidence coarse_precision
+    parse_error geocode_error matrix_error solver_error solver_infeasible geometry_error
+    render_error diagnostics_error http_error transport_error internal_error
+    normalization_unchanged normalization_unavailable normalization_unparsed
+    normalization_unknown_locality normalization_missing_locality normalization_exact
+    normalization_not_found normalization_ambiguous normalization_corrected
+""".split())
+_ENUMS = {
+    "stage": set("parse pdf_conversion geocode depot routing_matrix optimization routing_geometry render_map diagnostics".split()),
+    "source": set("alias cache yandex dadata nominatim yandex:cache-refresh dadata:cache-refresh nominatim:cache-refresh yandex_fallback yandex_crosscheck dadata+openai dadata+anthropic yandex+openai yandex+anthropic nominatim+openai nominatim+anthropic".split()),
+    "provider": set("yandex yandex_maps dadata dadata_suggest dadata_clean nominatim ors osrm alias config stub".split()),
+    "precision": set("exact nearest_house house number verified unknown street settlement city district".split()),
+    "resolver_status": set("verified review strong_mismatch alias not_found ambiguous unresolved".split()),
+    "outcome": set("accepted review rejected not_found technical_error not_attempted".split()),
+    "normalization_status": set("unchanged unavailable unparsed unknown_locality missing_locality exact not_found ambiguous corrected".split()),
+    "reason": REASON_CODES,
+    "stage_code": REASON_CODES,
+    "method": {"GET", "POST", "HEAD", "OPTIONS", "PUT", "DELETE", "PATCH"},
+    "file_type": {".xlsx", ".csv", ".pdf"},
+    "resource": {"page", "context", "browser"},
+}
+_NUMBERS = set("""
+    source_row stop_count point_count candidate_count resolver_version normalizer_version
+    extractor_version score confidence elapsed_ms upload_bytes attempt status max_bytes
+    backup_count failed_tiles zoom number
+""".split())
+_BOOLEANS = {"found", "retry", "feasible", "outside_expected_area", "requires_review"}
+_IDS = {"request_id", "run_id", "expected"}
+_SAFE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+_SAFE_VERSION = re.compile(r"[0-9]{8}(?:-[a-f0-9]{8,64})?\Z")
+_EVENT = re.compile(r"[a-z][a-z0-9_.]{0,80}\Z")
 
 
-def _redact(value: str) -> str:
-    for key, secret in os.environ.items():
-        if _SECRET_KEY.search(key) and len(secret) >= 6:
-            value = value.replace(secret, "[REDACTED]")
-    value = re.sub(r"(?<=://)[^/\s@]+@", "[REDACTED]@", value)
-    value = _SECRET_HEADER.sub(r"\1[REDACTED]", value)
-    return _SECRET_PAIR.sub(r"\1[REDACTED]", value)
+def reason_codes(values):
+    """Filter reason codes from old caches/providers; never log their raw values."""
+    if not isinstance(values, (tuple, list)):
+        return []
+    return list(dict.fromkeys(v for v in values if isinstance(v, str) and v in REASON_CODES))[:40]
 
 
-def _safe(value, key=""):
-    if _SECRET_KEY.search(key):
-        return "[REDACTED]"
-    if isinstance(value, dict):
-        return {str(k): _safe(v, str(k)) for k, v in list(value.items())[:60]}
-    if isinstance(value, (list, tuple)):
-        return [_safe(v) for v in value[:30]]
-    if isinstance(value, str):
-        return _redact(value)[:16000]
-    if value is None or isinstance(value, (int, float, bool)):
-        return value
-    return _redact(str(value))[:2000]
+def safe_fields(fields):
+    result = {}
+    dropped = False
+    for key, value in fields.items():
+        if key == "reason_codes":
+            result[key] = reason_codes(value)
+        elif key in _NUMBERS and type(value) in (int, float) and math.isfinite(value):
+            result[key] = value
+        elif key in _BOOLEANS and isinstance(value, bool):
+            result[key] = value
+        elif key in _ENUMS and isinstance(value, str) and value in _ENUMS[key]:
+            result[key] = value
+        elif key == "status" and isinstance(value, str) and value in _ENUMS["normalization_status"]:
+            result[key] = value
+        elif key == "redacted" and value == "[REDACTED]":
+            result[key] = value
+        elif key in _IDS and isinstance(value, str) and _SAFE_ID.fullmatch(value):
+            result[key] = value
+        elif key == "dictionary_version" and isinstance(value, str) and _SAFE_VERSION.fullmatch(value):
+            result[key] = value
+        elif value is None and key in (_NUMBERS | set(_ENUMS) | {"dictionary_version"}):
+            result[key] = None
+        else:
+            dropped = True
+    if dropped:
+        result["redacted"] = "[REDACTED]"
+    return result
+
+
+def error_reason(exc):
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, GeocodingError):
+            return exc.code if exc.code in {"not_found", "timeout", "unavailable", "blocked", "extraction"} else "geocode_error"
+        if isinstance(exc, httpx.TimeoutException) or isinstance(exc, TimeoutError):
+            return "timeout"
+        if isinstance(exc, httpx.HTTPStatusError):
+            return "http_error"
+        if isinstance(exc, httpx.TransportError):
+            return "transport_error"
+        exc = exc.__cause__ or exc.__context__
+    return "internal_error"
+
+
+def _exception_fields(exc_info):
+    """Keep exception class and frame names/line numbers, not text or source lines."""
+    exc = exc_info[1]
+    if exc is None:
+        return {}
+    parts = []
+    seen = set()
+    first = type(exc).__name__
+    while exc is not None and id(exc) not in seen and len(parts) < 8:
+        seen.add(id(exc))
+        frames = traceback.extract_tb(exc.__traceback__)[-20:] if exc.__traceback__ else []
+        parts.append(type(exc).__name__ + "".join(
+            f"\n  {frame.name}:{frame.lineno}" for frame in frames
+        ))
+        exc = exc.__cause__ or exc.__context__
+    return {"error_type": first, "traceback": "\nCaused by: ".join(parts)}
+
+
+def correlation():
+    return {key: _context.get().get(key) or uuid4().hex[:16]
+            for key in ("request_id", "run_id")}
+
+
+def write_diagnostic_report(path, rows, *, complete):
+    """Private, content-free JSON report; replace atomically, never expose input data."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {"schema_version": 1, **correlation(), "complete": complete,
+            "stops": [safe_fields(row) for row in rows]}
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=".diagnostics-", delete=False) as stream:
+            temp = Path(stream.name)
+            json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.write("\n")
+        os.replace(temp, path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def safe_url(url: str) -> str:
@@ -68,13 +179,13 @@ class JsonFormatter(logging.Formatter):
             "level": record.levelname,
             "logger": record.name,
             "release": os.getenv("COURIER_RELEASE", "development"),
-            "event": record.getMessage(),
+            "schema_version": 1,
+            "event": record.getMessage() if _EVENT.fullmatch(record.getMessage()) else "unstructured.event",
             **getattr(record, "event_fields", {}),
         }
         if record.exc_info:
-            entry["error_type"] = record.exc_info[0].__name__
-            entry["traceback"] = "".join(traceback.format_exception(*record.exc_info))
-        return json.dumps(_safe(entry), ensure_ascii=False, allow_nan=False)
+            entry.update(_exception_fields(record.exc_info))
+        return json.dumps(entry, ensure_ascii=False, allow_nan=False)
 
 
 class _FileHandler(RotatingFileHandler):
@@ -98,6 +209,7 @@ def configure_logging(path=None, *, max_bytes=5 * 1024 * 1024, backup_count=5, c
             _logger.removeHandler(handler)
             handler.close()
     _logger.setLevel(logging.INFO)
+    _logger.propagate = False
     formatter = JsonFormatter()
     stream = logging.StreamHandler(console if console is not None else sys.stderr)
     stream.setFormatter(formatter)
@@ -116,7 +228,12 @@ def configure_logging(path=None, *, max_bytes=5 * 1024 * 1024, backup_count=5, c
 
 
 def log_event(event: str, *, level=logging.INFO, exc_info=False, **fields):
-    _logger.log(level, event, extra={"event_fields": {**_context.get(), **fields}}, exc_info=exc_info)
+    data = safe_fields({**_context.get(), **fields})
+    if exc_info:
+        data.update(_exception_fields(sys.exc_info()))
+    # Do not attach raw exc_info to the logging record: other handlers could print it.
+    _logger.log(level, event if _EVENT.fullmatch(event) else "unstructured.event",
+                extra={"event_fields": data})
 
 
 @contextmanager
@@ -135,8 +252,14 @@ def stage(name: str, **fields):
         log_event("stage.started")
         try:
             yield
-        except Exception:
+        except Exception as exc:
+            code = {"parse": "parse_error", "pdf_conversion": "parse_error",
+                    "geocode": "geocode_error", "depot": "geocode_error",
+                    "routing_matrix": "matrix_error", "optimization": "solver_error",
+                    "routing_geometry": "geometry_error", "render_map": "render_error",
+                    "diagnostics": "diagnostics_error"}.get(name, "internal_error")
             log_event("stage.failed", level=logging.ERROR, exc_info=True,
+                      stage_code=code, reason=error_reason(exc),
                       elapsed_ms=round((time.monotonic() - started) * 1000, 1))
             raise
         else:
