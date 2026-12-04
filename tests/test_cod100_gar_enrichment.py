@@ -1,6 +1,7 @@
 """Synthetic GAR context accuracy, compatibility and publication regressions."""
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import FrozenInstanceError
 import json
 import sqlite3
@@ -48,6 +49,8 @@ def typed_archive(tmp_path):
             (113, "47", "Советская", "ул", 8, 4),
             (114, "47", "Северная", "ул", 8, 5),
             (115, "47", "Друговая", "ул", 8, 9),
+            (116, "47", "Сверхдлинноименованая Сад", "ул", 8, 3),
+            (117, "47", "Сверхдлинноименованная Сада", "ул", 8, 3),
             (200, "78", "Гороховая", "ул", 8, 10),
             (201, "78", "Комендантский", "пр-кт", 8, 10),
             (202, "78", "Дублирующая", "ул", 8, 11),
@@ -99,6 +102,7 @@ MATRIX = [
     ("protected-number", LO + "ул 16-я Учебная, д 12", None, "not_found"),
     ("one-common-word", LO + "ул Длинноименованная Дуб, д 12", None, "not_found"),
     ("close-tie", LO + "ул Солничная, д 12", None, "ambiguous_street"),
+    ("ineligible-competitor", LO + "ул Сверхдлинноименованная Сад, д 12", None, "ambiguous_street"),
     ("same-street-region-only", "Ленинградская обл, ул Советская, д 12", None, "ambiguous_street"),
     ("no-admin", "мкр Береговой, ул Лесная, д 12", None, "missing_context"),
     ("outside-coverage", "Московская область, ул Учебная, д 12", None, "unknown_context"),
@@ -119,7 +123,7 @@ def test_context_matrix(typed_root, case_id, address, target_id, status, record_
     assert enriched.street_object_id == target_id
     assert enriched.original == parts
     assert enriched.dictionary_version == snapshot.version
-    assert enriched.typed_context_version == 1
+    assert enriched.typed_context_version == enriched.enrichment_version == 1
     for field in ("original", "region", "district_admin", "settlement", "parent_localities", "areas",
                   "house", "block", "building", "litera", "flat", "flat_kind", "entrance",
                   "floor", "delivery_notes", "courier_zone", "unresolved", "reason_codes"):
@@ -165,7 +169,7 @@ def test_synthetic_accuracy_summary(typed_root, record_property):
 
 def test_old_flat_snapshot_does_not_invent_typed_roles(typed_root):
     db = typed_root / "current" / "streets.sqlite"
-    with sqlite3.connect(db) as con:
+    with closing(sqlite3.connect(db)) as con, con:
         con.execute("DROP TABLE street_paths")
         con.execute("DELETE FROM metadata WHERE key='typed_context_version'")
     assert AddressDictionary.open_current(typed_root).normalize(LO + "ул Учебная, д 12").object_id == 100
@@ -199,7 +203,7 @@ def test_snapshot_is_immutable_and_pinned_through_rotation(typed_root, typed_arc
 
 def test_rollback_to_legacy_generation_is_supported(typed_root, typed_archive):
     db = typed_root / "current" / "streets.sqlite"
-    with sqlite3.connect(db) as con:
+    with closing(sqlite3.connect(db)) as con, con:
         con.execute("DROP TABLE street_paths")
         con.execute("DELETE FROM metadata WHERE key='typed_context_version'")
     manifest_path = typed_root / "current" / "manifest.json"
@@ -220,7 +224,7 @@ def test_invalid_typed_path_prevents_publication(typed_root, typed_archive, monk
     original = updater.build_dictionary
     def damaged(archive, db, version):
         stats = original(archive, db, version)
-        with sqlite3.connect(db) as con:
+        with closing(sqlite3.connect(db)) as con, con:
             if damage == "missing":
                 con.execute("DELETE FROM street_paths WHERE object_id=100")
             elif damage == "bad-root":
