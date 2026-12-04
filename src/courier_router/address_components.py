@@ -191,7 +191,11 @@ def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
             unresolved.append(ev(start, end, rule))
 
     def named(key, kind, name, start, end, rule):
-        if not _safe_name(name):
+        # The established V.O. alias is a name only for a numbered street line.
+        # Keep the source abbreviation and offsets; the comparison key handles it.
+        line_alias = (key == "street" and kind == "линия" and bool(re.fullmatch(
+            r"[0-9]+-[аяй]\s+(?:в\.\s*о\.?|во)", name, re.I)))
+        if not _safe_name(name) and not line_alias:
             unknown(start, end)
             return
         value = NamedPlace(kind, normalize_name(name))
