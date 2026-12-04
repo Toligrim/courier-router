@@ -37,6 +37,7 @@ def test_v2_address_contract(case, record_property):
     expected = case["expected"]["status"]
     assert result.legacy_status == expected
     assert result.resolver_version == STRUCTURED_RESOLVER_VERSION == 8
+    assert result.parser_version == 2
     assert result.status == ("rejected" if expected == "strong_mismatch" else expected)
     assert result.reason_codes and set(result.reason_codes) <= REASON_CODES
     if result.status == "verified":
@@ -254,3 +255,31 @@ def test_line_alias_parser_preserves_original_and_offsets():
     e = parts.street.evidence[0]
     assert raw[slice(*e.span)] == e.raw == "15-я линия В.О."
     assert not parts.unresolved
+
+
+def test_v2_contract_summary(record_property):
+    counts = {"verified": 0, "review": 0, "rejected": 0}
+    repairs = {}
+    for case in CASES:
+        value = YResult(url="https://example.invalid/synthetic-card", **case["card"])
+        result = validate_yandex_candidate(case["address"], value, courier_zone=case["district"])
+        counts[result.status] += 1
+        assert result.legacy_status == case["expected"]["status"]
+        if "known_v1" in case:
+            repairs[case["id"]] = {"v1_baseline": case["known_v1"]["status"],
+                                   "v2": result.status}
+    assert counts == {"verified": 11, "review": 6, "rejected": 14}
+    assert repairs == {
+        "micro-omitted": {"v1_baseline": "strong_mismatch", "v2": "review"},
+        "territory-conflict": {"v1_baseline": "review", "v2": "rejected"},
+        "numbered-settlement-conflict": {"v1_baseline": "verified", "v2": "rejected"},
+        "wrong-region": {"v1_baseline": "review", "v2": "rejected"},
+    }
+    record_property("v2_contract_status_counts", json.dumps(counts, sort_keys=True))
+    record_property("v2_known_gap_repairs", json.dumps(repairs, sort_keys=True))
+
+
+def test_unsupported_schema_is_technical_error():
+    request = replace(parse_address(SPB + "12"), schema_version=99)
+    candidate = parse_candidate(ProviderCard("Учебная улица, 12", "Санкт-Петербург", True))
+    assert compare_address(request, candidate).status == "technical_error"
