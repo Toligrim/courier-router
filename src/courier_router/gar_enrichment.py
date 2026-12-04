@@ -13,6 +13,7 @@ from .address_components import AddressComponents, Component, Evidence, NamedPla
 from .address_dictionary import SCHEMA_VERSION, _edits, _PROTECTED, load_current_snapshot
 
 TYPED_CONTEXT_VERSION = 1
+ENRICHMENT_VERSION = 1
 _REGION_CODES = {
     NamedPlace("oblast", "ленинградская область"): "47",
     NamedPlace("federal_city", "санкт-петербург"): "78",
@@ -153,6 +154,7 @@ class Enrichment:
     street_object_id: int | None = None
     candidates: tuple[StreetCandidate, ...] = ()
     unverified_areas: tuple[Component[NamedPlace], ...] = ()
+    enrichment_version: int = ENRICHMENT_VERSION
 
 
 def _locality(a: GarAncestor, place: NamedPlace) -> bool:
@@ -194,26 +196,26 @@ def _scripts(value: str) -> set[str]:
         {"cyrillic"} if re.search(r"[а-я]", value) else set())
 
 
-def _fuzzy_score(source: str, target: str) -> float | None:
+def _fuzzy_score(source: str, target: str) -> tuple[float, bool] | None:
     if not 5 <= len(source) <= 160 or len(target) > 160:
         return None
     a, b = source.split(), target.split()
-    if (len(a) != len(b)
-            or [w for w in a if any(c.isdigit() for c in w)] != [w for w in b if any(c.isdigit() for c in w)]
+    if ([w for w in a if any(c.isdigit() for c in w)] != [w for w in b if any(c.isdigit() for c in w)]
             or (set(a) & _PROTECTED_WORDS) != (set(b) & _PROTECTED_WORDS)):
         return None
-    changed = [(x, y) for x, y in zip(a, b) if x != y]
-    if len(changed) != 1:
-        return None
-    x, y = changed[0]
-    if min(len(x), len(y)) < 5 or _scripts(x) != _scripts(y):
-        return None
-    # A shared word alone is never sufficient. Check the changed token itself.
-    if (_edits(x, y) > (2 if min(len(x), len(y)) >= 10 else 1)
-            or SequenceMatcher(None, x, y, autojunk=False).ratio() < 0.78):
-        return None
     score = SequenceMatcher(None, source, target, autojunk=False).ratio()
-    return score if score >= 0.78 else None
+    if score < 0.78:
+        return None
+    # Ineligible but textually close streets can still veto a correction.
+    changed = [(x, y) for x, y in zip(a, b) if x != y]
+    eligible = False
+    if len(a) == len(b) and len(changed) == 1:
+        x, y = changed[0]
+        eligible = (min(len(x), len(y)) >= 5
+                    and len(_scripts(x)) == 1 and _scripts(x) == _scripts(y)
+                    and _edits(x, y) <= (2 if min(len(x), len(y)) >= 10 else 1)
+                    and SequenceMatcher(None, x, y, autojunk=False).ratio() >= 0.78)
+    return score, eligible
 
 
 def enrich_address(parts: AddressComponents, snapshot: GarSnapshot | None) -> Enrichment:
@@ -325,15 +327,15 @@ def enrich_address(parts: AddressComponents, snapshot: GarSnapshot | None) -> En
 
     scored = []
     for s in rows:
-        score = _fuzzy_score(key, _street_key(s.name, s.kind))
-        if score is not None:
-            scored.append((score, s))
+        match = _fuzzy_score(key, _street_key(s.name, s.kind))
+        if match is not None:
+            scored.append((match[0], s, match[1]))
     scored.sort(key=lambda pair: (-pair[0], pair[1].object_id))
-    if not scored:
+    if not any(eligible for _, _, eligible in scored):
         return result("not_found")
-    candidates = tuple(candidate(s, score, "gar_fuzzy_candidate") for score, s in scored[:3])
-    best_score, best = scored[0]
-    if (best_score < 0.88 or (len(scored) > 1 and best_score - scored[1][0] < 0.08)
+    candidates = tuple(candidate(s, score, "gar_fuzzy_candidate") for score, s, _ in scored[:3])
+    best_score, best, eligible = scored[0]
+    if (not eligible or best_score < 0.88 or (len(scored) > 1 and best_score - scored[1][0] < 0.08)
             or (not places and _last_locality(best) is not None)):
         return result("ambiguous_street", candidates=candidates)
     c = candidate(best, best_score, "gar_unique_typo")
