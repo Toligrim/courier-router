@@ -79,9 +79,9 @@ resolver и CLI с mock YResult, исходную строку, удаление
 
 Исторический V1 baseline: 483 passed на Pi / CPython 3.13.14 (COD-93/94),
 до добавления этой матрицы. Это не результат текущего candidate.
-Для нового набора прогноз по анализу кода: 31 адресных cases,
-4 документированных адресных расхождения и два
-дефекта edit/alias. Фактический результат **ещё не измерен**. Любое
+Для нового набора прогноз по анализу кода: 38 тестовых случаев, включая
+31 адресный, 4 предполагаемых адресных расхождения и два дефекта edit/alias.
+Ожидается 32 passed + 6 xfail для нового набора, но это только прогноз. Фактический результат **ещё не измерен**. Любое
 непредусмотренное расхождение — FAIL, не превращать его автоматически в xfail.
 Strict xfail разрешён только для KnownV1Gap с проверенным конкретным симптомом;
 исправление дефекта даёт XPASS (ошибка suite до удаления соответствующего mark).
@@ -97,7 +97,7 @@ venv с [проверенными ARM64 pins](../requirements/arm64-py313.snapsh
 
 ```bash
 # Внутри offline namespace и выделенного test venv:
-python -m pytest -q -rxX tests/test_cod95_regressions.py --junitxml=cod95-baseline.xml
+python -m pytest -q -rxX -o junit_family=xunit1 tests/test_cod95_regressions.py --junitxml=cod95-baseline.xml
 python -m pytest -q -rxX
 ```
 
