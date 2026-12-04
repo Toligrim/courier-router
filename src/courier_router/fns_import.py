@@ -11,6 +11,7 @@ import sqlite3
 import xml.etree.ElementTree as ET
 
 from .address_dictionary import AddressDictionary, SCHEMA_VERSION, street_type, text_key
+from .gar_enrichment import GarSnapshot, TYPED_CONTEXT_VERSION
 
 REGIONS = {"47", "78"}
 
@@ -101,11 +102,12 @@ def build_dictionary(archive, output: Path, version: str) -> dict:
                                       ancestry TEXT NOT NULL);
         """)
         con.executemany("INSERT INTO metadata VALUES(?,?)", [("version", str(version)),
-                        ("schema_version", str(SCHEMA_VERSION)), ("typed_context_version", "1")])
+                        ("schema_version", str(SCHEMA_VERSION)), ("typed_context_version", str(TYPED_CONTEXT_VERSION))])
         con.executemany("INSERT INTO streets VALUES(?,?,?,?,?,?)", streets)
         con.executemany("INSERT INTO street_paths VALUES(?,?)", paths)
         con.commit()
     return {"counts": dict(counts), "excluded_orphans": dict(rejected),
+            "typed_context_version": TYPED_CONTEXT_VERSION,
             "members": [{"name": m.filename, "crc32": m.CRC, "bytes": m.file_size,
                          "compressed_bytes": m.compress_size} for m in files.values()]}
 
@@ -127,7 +129,6 @@ def validate_dictionary(database: Path, previous: dict | None = None, *, min_str
     snapshot = AddressDictionary(database)
     # Old schema-1 releases remain usable for legacy readers and rollback.
     # When typed context is advertised, validate every path before publication.
-    from .gar_enrichment import GarSnapshot
     GarSnapshot.from_database(database)
     return {"counts": counts, "version": snapshot.version}
 
