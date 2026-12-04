@@ -22,8 +22,8 @@ import xml.etree.ElementTree as ET
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SIZES = (6, 20, 50)
-PROTOCOL = 1
+SIZES = (6, 10, 15)
+PROTOCOL = 2
 STAGES = ("parse", "geocode", "diagnostics", "depot", "routing_matrix",
           "optimization", "routing_geometry", "render_map")
 
@@ -166,7 +166,7 @@ def _worker(directory, count, cache, source_sha):
             return httpx.Response(200, json={"distances": distances, "durations": durations})
         if "/directions/" in request.url.path:
             calls["directions"] += 1
-            # Deliberately supports >50 synthetic points. Not an ORS limit test.
+            # Synthetic geometry; not a test of provider limits.
             return httpx.Response(200, json={"features": [{"geometry": {
                 "type": "LineString", "coordinates": payload["coordinates"]}}]})
         raise AssertionError("Unexpected routing path")
