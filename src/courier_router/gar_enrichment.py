@@ -93,13 +93,14 @@ class GarSnapshot:
                 "ORDER BY s.object_id"
             ).fetchall()
             count = con.execute("SELECT COUNT(*) FROM street_paths").fetchone()[0]
-        if count != len(rows):
+        if count != len(rows) or not rows:
             raise ValueError("GAR street/path count mismatch")
         streets = []
         ancestors = {}
         roots = {}
         for oid, name, kind, region, raw_path in rows:
-            if raw_path is None:
+            if (type(oid) is not int or oid <= 0 or not name.strip() or not kind.strip()
+                    or raw_path is None):
                 raise ValueError("Missing GAR street ancestry")
             data = json.loads(raw_path)
             if not isinstance(data, list) or not 1 <= len(data) < 32:
@@ -120,7 +121,7 @@ class GarSnapshot:
                 record = (region, parent_id, ancestor)
                 if ancestors.setdefault(ancestor.object_id, record) != record:
                     raise ValueError("Inconsistent GAR ancestry")
-                path.append(ancestor)
+                path.append(ancestors[ancestor.object_id][2])
             root = path[0]
             if (root.level != 1 or any(a.level == 1 for a in path[1:])
                     or region not in _ROOT_NAMES or _key(root.name) not in _ROOT_NAMES[region]
@@ -286,8 +287,8 @@ def enrich_address(parts: AddressComponents, snapshot: GarSnapshot | None) -> En
         elif area.kind in ("microdistrict", "territory") and strong_locality:
             # Unknown supplemental area is not proof of absence. It cannot
             # justify fuzzy correction or match a conflicting known area.
-            if any(a.level == 7 and _AREA_TYPES.get(_key(a.kind).strip(" .")) == area.kind
-                   for s in scope for a in s.ancestry if _key(a.name) == _key(area.name)):
+            if any(a.level == 7 and _key(a.name) == _key(area.name)
+                   for s in all_rows for a in s.ancestry):
                 return result("unknown_context")
             unverified.append(component)
         else:
