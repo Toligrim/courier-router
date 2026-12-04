@@ -840,14 +840,16 @@ def build_parser():
 def main():
     configure_logging()
     args = build_parser().parse_args()
-    try:
-        return args.func(args) or 0
-    except KeyboardInterrupt:
-        return 130
-    except Exception as e:
-        log_event("cli.failed", level=40, exc_info=True)
-        print("ERROR: маршрут не построен; см. структурированные события диагностики.", file=sys.stderr)
-        return 2
+    ids = correlation()
+    with log_context(**ids):
+        try:
+            return args.func(args) or 0
+        except KeyboardInterrupt:
+            return 130
+        except Exception as exc:
+            log_event("cli.failed", level=40, exc_info=True, reason=error_reason(exc))
+            print(f"ERROR: операция не выполнена. Номер ошибки: {ids['request_id']}", file=sys.stderr)
+            return 2
 
 
 if __name__ == "__main__":

@@ -275,8 +275,13 @@ def stage(name: str, **fields):
                     "routing_matrix": "matrix_error", "optimization": "solver_error",
                     "routing_geometry": "geometry_error", "render_map": "render_error",
                     "diagnostics": "diagnostics_error"}.get(name, "internal_error")
+            row_fields = {}
+            if name == "parse":
+                match = re.match(r"Строка (\d{1,9})(?:\D|$)", str(exc))
+                if match:
+                    row_fields["source_row"] = int(match.group(1))
             log_event("stage.failed", level=logging.ERROR, exc_info=True,
-                      stage_code=code, reason=error_reason(exc),
+                      stage_code=code, reason=error_reason(exc), **row_fields,
                       elapsed_ms=round((time.monotonic() - started) * 1000, 1))
             raise
         else:

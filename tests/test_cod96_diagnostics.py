@@ -24,6 +24,7 @@ def scenario(tmp_path, monkeypatch, diagnostics_logger):
         db_path=str(tmp_path / "db.sqlite"), default_service_min=10,
         geocoder="yandex", router="ors", llm_provider="none", address_dictionary_dir="",
         depot_lat="60.0", depot_lon="30.0", depot_address="Синтетическая база",
+        solver_time_limit_sec=2, tile_url="https://example.invalid", tile_user_agent="synthetic",
     ))
     book = Workbook()
     for index in range(3):
@@ -212,3 +213,66 @@ def test_failed_pdf_keeps_safe_report_and_request_id(scenario, tmp_path, monkeyp
     assert any(e.get("request_id") == request_id and e.get("run_id") == data["run_id"]
                and e.get("stage_code") == "matrix_error" for e in logs)
     assert all(value not in safe.read_text() + s.path.read_text() for value in (PRIVATE, PHONE, SECRET))
+
+
+
+@pytest.mark.parametrize("failure,stage_code", [
+    ("solver", "solver_error"), ("geometry", "geometry_error"), ("render", "render_error"),
+])
+def test_later_stage_failure_keeps_geocoding_reports(scenario, monkeypatch, failure, stage_code):
+    s = scenario
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("synthetic stage failure")
+
+    class Router:
+        def matrix(self, coords):
+            n = len(coords)
+            return ([[0 if i == j else 300 for j in range(n)] for i in range(n)],
+                    [[0 if i == j else 1000 for j in range(n)] for i in range(n)])
+
+        def geometry(self, coords):
+            if failure == "geometry":
+                fail()
+            return list(coords)
+
+    monkeypatch.setattr(cli, "get_router", lambda c: Router())
+    if failure == "solver":
+        monkeypatch.setattr(cli, "solve_single_vehicle", fail)
+    monkeypatch.setattr(cli, "render_map", fail if failure == "render" else
+                        lambda *args, **kwargs: pytest.fail("render must not be reached"))
+    with pytest.raises(RuntimeError, match="synthetic stage failure"):
+        cli.cmd_plan(s.args)
+    report, events = _safe_report(s)
+    assert report["complete"]
+    assert (s.out / "geocoding-report.json").is_file()
+    assert any(e.get("stage_code") == stage_code for e in events)
+
+
+def test_alias_and_existing_cache_have_safe_source_codes(scenario, tmp_path, monkeypatch):
+    s = scenario
+
+    class Router:
+        def matrix(self, coords):
+            raise RuntimeError("synthetic matrix failure")
+
+    monkeypatch.setattr(cli, "get_router", lambda c: Router())
+    with pytest.raises(RuntimeError, match="synthetic matrix failure"):
+        cli.cmd_plan(s.args)
+    db = cli.Storage(str(tmp_path / "db.sqlite"))
+    try:
+        db.put_alias(PRIVATE, "", 60.01, 30.01)
+        address = PRIVATE.replace("д 12", "д 13")
+        old = db.get_geocode(address, "")
+        old.raw["_resolver"].pop("reasons")
+        db.put_geocode(address, "", old)
+    finally:
+        db.con.close()
+    monkeypatch.setattr(ym, "lookup_batch", lambda *args: pytest.fail("warm cache must not call provider"))
+    with pytest.raises(RuntimeError, match="synthetic matrix failure"):
+        cli.cmd_plan(s.args)
+    report, _ = _safe_report(s)
+    first, second, third = report["stops"]
+    assert first["source"] == "alias" and "alias_hit" in first["reason_codes"]
+    assert second["source"] == "cache" and "legacy_evidence_unavailable" in second["reason_codes"]
+    assert third["source"] == "cache" and "final_cache_hit" in third["reason_codes"]

@@ -4,9 +4,11 @@ JSON Lines, schema_version=1. Логи содержат структуриров
 текста адресов, кандидатов, URL, телефонов, заказов, исходников и сообщений
 исключений. Traceback содержит только классы исключений, имена функций и
 номера строк. Это схема событий приложения, не сторонних access/debug logs.
-Не включайте debug/HTTP wire logging. Не публикуйте журналы: старые файлы могут содержать прежние
-данные. Путь задаётся COURIER_LOG_FILE; отдельные журналы DEV и production.
-Файлы 0600. Не менять production без согласования.
+Не включайте debug/HTTP wire logging. Не публикуйте журналы: старые файлы могут
+содержать прежние данные. На production путь /var/log/courier-router/application.jsonl,
+локально data/logs/application.jsonl; COURIER_LOG_FILE переопределяет путь.
+DEV и production используют отдельные журналы. Файлы 0600, каталог 0750.
+Не менять production без согласования.
 
 ## Найти инцидент
 
@@ -49,6 +51,8 @@ rejected/not_found/technical_error и not_attempted. complete=false —
 удаляются приватные файлы, безопасный отчёт сохраняется, если был создан.
 Если запись отчёта после успеха не удалась, ORS не вызывается; при
 ошибке записи на аварийном пути исходное исключение не подменяется.
+not_attempted означает, что финальная проверка строки не выполнена:
+batch-prefetch V1 мог уже запросить кандидатов для последующих строк.
 
 reason_codes описывают реально применённые V1 проверки: street_conflict,
 house_mismatch, block_missing, structure_mismatch,
@@ -71,3 +75,10 @@ score, retry или общего override в COD-96.
 DEV dry-run 14 суток не удаляет файлы автоматически. Старые журналы
 не переписываются; оценить их очистку отдельно. Обновление/rollback
 по [ops/README.md](../ops/README.md).
+
+Для диагностики запуска используйте `journalctl -u courier-router-web.service`
+или соответствующий DEV unit. Настройка логов VPS —
+[ops/courier-router-diagnostics.conf](../ops/courier-router-diagnostics.conf).
+При согласованном изменении drop-in проверить effective unit, daemon-reload,
+перезапустить только целевой сервис, проверить /health, logging.ready и права.
+Не направлять несколько CLI-процессов в один production JSON-файл.
