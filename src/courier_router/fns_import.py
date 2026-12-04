@@ -126,11 +126,11 @@ def validate_dictionary(database: Path, previous: dict | None = None, *, min_str
             old_count = previous.get("counts", {}).get(region, 0)
             if old_count and not 0.8 <= count / old_count <= 1.25:
                 raise ValueError(f"Необычное изменение количества улиц региона {region}")
-    snapshot = AddressDictionary(database)
+    version = AddressDictionary(database).version
     # Old schema-1 releases remain usable for legacy readers and rollback.
     # When typed context is advertised, validate every path before publication.
     GarSnapshot.from_database(database)
-    return {"counts": counts, "version": snapshot.version}
+    return {"counts": counts, "version": version}
 
 
 def validate_canaries(database: Path) -> None:
