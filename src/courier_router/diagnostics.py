@@ -42,13 +42,32 @@ REASON_CODES = frozenset("""
     normalization_unchanged normalization_unavailable normalization_unparsed
     normalization_unknown_locality normalization_missing_locality normalization_exact
     normalization_not_found normalization_ambiguous normalization_corrected
+    v2_region_missing_request v2_region_missing_candidate v2_region_conflict
+    v2_region_ambiguous v2_district_admin_missing_request v2_district_admin_missing_candidate
+    v2_district_admin_conflict v2_district_admin_ambiguous v2_settlement_missing_request
+    v2_settlement_missing_candidate v2_settlement_conflict v2_settlement_ambiguous
+    v2_street_missing_request v2_street_missing_candidate v2_street_conflict
+    v2_street_ambiguous v2_house_missing_request v2_house_missing_candidate
+    v2_house_conflict v2_house_ambiguous v2_block_missing_request
+    v2_block_missing_candidate v2_block_conflict v2_block_ambiguous
+    v2_building_missing_request v2_building_missing_candidate v2_building_conflict
+    v2_building_ambiguous v2_litera_missing_request v2_litera_missing_candidate
+    v2_litera_conflict v2_litera_ambiguous v2_parent_localities_missing_request
+    v2_parent_localities_missing_candidate v2_parent_localities_conflict v2_parent_localities_ambiguous
+    v2_microdistrict_missing_request v2_microdistrict_missing_candidate v2_microdistrict_conflict
+    v2_microdistrict_ambiguous v2_territory_missing_request v2_territory_missing_candidate
+    v2_territory_conflict v2_territory_ambiguous v2_snt_missing_request
+    v2_snt_missing_candidate v2_snt_conflict v2_snt_ambiguous
+    v2_areas_missing_request v2_areas_missing_candidate v2_areas_conflict
+    v2_areas_ambiguous v2_supported_street_correction v2_request_unresolved
+    v2_candidate_unresolved v2_dictionary_uncertain v2_components_match
 """.split())
 _ENUMS = {
     "stage": set("parse pdf_conversion geocode depot routing_matrix optimization routing_geometry render_map diagnostics".split()),
     "source": set("alias cache yandex dadata nominatim yandex:cache-refresh dadata:cache-refresh nominatim:cache-refresh yandex_fallback yandex_crosscheck dadata+openai dadata+anthropic yandex+openai yandex+anthropic nominatim+openai nominatim+anthropic".split()),
     "provider": set("yandex yandex_maps dadata dadata_suggest dadata_clean nominatim ors osrm alias config stub".split()),
     "precision": set("exact nearest_house house number verified unknown street settlement city district".split()),
-    "resolver_status": set("verified review strong_mismatch alias not_found ambiguous unresolved".split()),
+    "resolver_status": set("verified review strong_mismatch alias not_found ambiguous unresolved rejected technical_error".split()),
     "outcome": set("accepted review rejected not_found technical_error not_attempted".split()),
     "normalization_status": set("unchanged unavailable unparsed unknown_locality missing_locality exact not_found ambiguous corrected".split()),
     "reason": REASON_CODES,
