@@ -11,7 +11,6 @@ import math
 from pathlib import Path
 import platform
 import re
-import resource
 import socket
 import statistics
 import subprocess
@@ -101,6 +100,8 @@ def _network_guard():
 
 
 def _worker(directory, count, cache, source_sha):
+    import resource
+
     _network_guard()
     sys.path.insert(0, str(ROOT / "src"))
     import httpx
@@ -173,7 +174,7 @@ def _worker(directory, count, cache, source_sha):
     def get_router(_):
         router = ORSRouter("synthetic-offline-not-a-key")
         router.client.close()
-        router.client = httpx.Client(transport=httpx.MockTransport(ors_response))
+        router.client = httpx.Client(transport=httpx.MockTransport(ors_response), trust_env=False)
         clients.append(router.client)
         return router
 
@@ -190,7 +191,7 @@ def _worker(directory, count, cache, source_sha):
         return httpx.Response(200, content=png.getvalue())
 
     def tile_client(**kwargs):
-        return httpx.Client(transport=httpx.MockTransport(tile_response), **kwargs)
+        return httpx.Client(transport=httpx.MockTransport(tile_response), trust_env=False, **kwargs)
 
     stream = io.StringIO()
     diagnostics.configure_logging(out / "events.jsonl", console=stream)
@@ -221,8 +222,8 @@ def _worker(directory, count, cache, source_sha):
     if not route["feasible"] or not all_orders_preserved or not report["complete"] or \
        sorted(r["source_row"] for r in report["stops"]) != list(expected):
         raise RuntimeError("Route or diagnostics lost/duplicated orders")
-    if len(raw) != count or sorted(r["row"] for r in raw) != list(expected):
-        raise RuntimeError("Private report lost/duplicated orders")
+    if len(raw) != count or {r["row"]: (r["order_no"], r["raw"]) for r in raw} != expected:
+        raise RuntimeError("Private report lost/duplicated orders or changed raw address")
     with Image.open(out / "route.png") as image:
         if image.size != (1600, 1200):
             raise RuntimeError("Wrong rendered map size")
@@ -246,6 +247,7 @@ def _worker(directory, count, cache, source_sha):
         "peak_rss_kib": after.ru_maxrss, "stage_ms": stages,
         "mock_calls": dict(calls), "live_external_requests": 0,
         "outcomes": outcomes, "cache_sources": cache_sources,
+        "happy_path_quality_pass": outcomes == {"accepted": count},
         "all_orders_preserved": all_orders_preserved, "visits": len(actual),
         "route_summary": route["summary"],
     }
@@ -286,7 +288,8 @@ def _main():
             pair.mkdir()
             for cache in ("cold", "warm"):
                 subprocess.run([sys.executable, str(Path(__file__).resolve()), "_worker",
-                                str(pair), str(count), cache, args.expected_sha], check=True)
+                                str(pair), str(count), cache, args.expected_sha],
+                               check=True, timeout=120)
                 m = json.loads((pair / cache / "metrics.json").read_text())
                 m["repeat"] = repeat
                 measurements.append(m)
