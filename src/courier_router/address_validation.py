@@ -9,7 +9,8 @@ import re
 from typing import Literal
 
 from .address_components import (
-    AddressComponents, Component, Evidence, NamedPlace, normalize_name, parse_address,
+    AddressComponents, Component, Evidence, NamedPlace, PARSER_VERSION, SCHEMA_VERSION,
+    normalize_name, parse_address,
 )
 from .gar_enrichment import Enrichment, _street_key
 
@@ -61,6 +62,7 @@ class ValidationResult:
     components: tuple[ComponentComparison, ...] = ()
     ambiguous: bool = False
     resolver_version: int = STRUCTURED_RESOLVER_VERSION
+    parser_version: int = PARSER_VERSION
 
     @property
     def legacy_status(self) -> str:
@@ -80,7 +82,10 @@ def _house_insertion(raw: str) -> int | None:
     fully recognized street, without reading any value from the request.
     """
     positions = []
-    for match in re.finditer(r"(?<!\w)[0-9]", raw):
+    matches = list(re.finditer(r"(?<!\w)[0-9]", raw))
+    if len(matches) > 32:
+        return None
+    for match in matches:
         pos = match.start()
         if not pos or raw[pos - 1] not in " ,;\t":
             continue
@@ -322,9 +327,12 @@ def _parents(request, candidate) -> ComponentComparison:
 
 
 def _effective_street(request: AddressComponents, enrichment: Enrichment | None) -> Component:
-    if enrichment is not None and enrichment.original == request and enrichment.status == "corrected":
+    if (enrichment is not None and enrichment.original == request and enrichment.status == "corrected"
+            and enrichment.typed_context_version == 1 and enrichment.enrichment_version == 1
+            and request.street.state == "known" and request.street.value is not None):
         street = enrichment.effective.street
         if (street.state == "known" and street.value is not None and street.confidence == "supported"
+                and street.value.kind == request.street.value.kind
                 and enrichment.dictionary_version and enrichment.street_object_id is not None
                 and replace(enrichment.effective, street=request.street) == request
                 and any(e.source == "gar" and e.rule == "gar_unique_typo"
@@ -345,6 +353,8 @@ def compare_address(request: AddressComponents, candidate: CandidateAddress,
                     enrichment: Enrichment | None = None) -> ValidationResult:
     """Compare address evidence only; never use coordinates, ranking or courier zone."""
     other = candidate.components
+    if request.schema_version != SCHEMA_VERSION or other.schema_version != SCHEMA_VERSION:
+        return lookup_failure("internal_error")
     effective_street = _effective_street(request, enrichment)
     comparisons = tuple(_comparison(key, effective_street if key == "street" else getattr(request, key),
                                     getattr(other, key), required=key in _CRITICAL)
