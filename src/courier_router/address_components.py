@@ -118,6 +118,9 @@ _PLACE = re.compile(r"(" + _alternation({**LOCALITIES, **AREAS}) + r")\.?\s+(.+)
 _REGION = re.compile(r"(.+?)\s+(обл(?:асть)?|край|республика|автономный округ|автономная область)\.?", re.I)
 _DISTRICT = re.compile(r"(.+?)\s+(?:р-н|район)\.?", re.I)
 _FEDERAL = re.compile(r"(?:спб|санкт\s*[-–—]\s*петербург)", re.I)
+_INLINE_PLACE = re.compile(
+    r"(?<!\w)(?:г|пос|дер|пгт|мкр|тер|снт)\.?\s+(?=[а-яёa-z0-9])", re.I
+)
 _NOTES = re.compile(r"(?<!\w)(?:комментарий|примечание)\s*:", re.I)
 _MISPLACED = re.compile(r"(?<!\w)кв\.?\s+(?=(?:д|дом)\.?\s*[0-9])", re.I)
 # Names with unrecognized punctuation or standalone trailing numbers are
@@ -129,7 +132,9 @@ def _safe_name(value: str) -> bool:
     return (bool(_NAME.fullmatch(value)) and "_" not in value
             and any(c.isalpha() for c in value)
             and not re.search(r"(?:^|\s)[0-9]+$", value)
-            and not re.search(r"[0-9]{5,}", value))
+            and not re.search(r"[0-9]{5,}", value)
+            and not re.search(r"(?<!\w)(?:кв|квартира|офис|подъезд|этаж|телефон|домофон|комментарий|примечание)(?!\w)",
+                              value, re.I))
 
 
 def _known(value, evidence, confidence: Confidence = "explicit") -> Component:
@@ -145,7 +150,9 @@ def _merge(old: Component, value, evidence, confidence: Confidence = "explicit")
     values = old.alternatives if old.state != "known" else (old.value,)
     if value not in values:
         values += (value,)
-    return Component(None, "conflict", "uncertain", ev, values)
+    # An already ambiguous component is not a proven explicit contradiction.
+    state = "ambiguous" if old.state == "ambiguous" else "conflict"
+    return Component(None, state, "uncertain", ev, values)
 
 
 def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
@@ -170,10 +177,19 @@ def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
             unresolved.append(ev(start, end, rule))
 
     def named(key, kind, name, start, end, rule):
-        if _safe_name(name):
-            put(key, NamedPlace(kind, normalize_name(name)), start, end, rule)
-        else:
+        if not _safe_name(name):
             unknown(start, end)
+            return
+        value = NamedPlace(kind, normalize_name(name))
+        previous = fields[key]
+        put(key, value, start, end, rule)
+        if (key == "settlement" and previous.state == "known"
+                and previous.value.kind != kind):
+            # Two differently typed places may be nested or conflicting.
+            # Without an explicit relation do not invent a hierarchy.
+            merged = fields[key]
+            fields[key] = Component(None, "ambiguous", "uncertain",
+                                    merged.evidence, merged.alternatives)
 
     def geographic(start: int, end: int) -> None:
         raw = original[start:end]
@@ -210,6 +226,16 @@ def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
             return
         match = _PLACE.fullmatch(raw)
         if match and _STREET.search(match[2]):
+            street_markers = list(_STREET.finditer(raw, match.start(2)))
+            if len(street_markers) == 1:
+                street_marker = street_markers[0]
+                boundary = street_marker.start()
+                # Both explicit roles must have a nonempty name.
+                if (_safe_name(raw[match.start(2):boundary].strip())
+                        and _safe_name(raw[street_marker.end():].strip())):
+                    geographic(start, start + len(raw[:boundary].rstrip()))
+                    geographic(start + boundary, end)
+                    return
             unknown(start, end, "unresolved_geography_boundary")
             return
         if match:
@@ -238,7 +264,10 @@ def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
                     name = before + " " + after
                 else:
                     # Do not guess whether the unmarked prefix is a locality.
-                    unknown(start, start + marker.start(), "unmarked_prefix")
+                    if _FEDERAL.fullmatch(before) or normalize_name(before) == "ло":
+                        geographic(start, start + len(raw[:marker.start()].rstrip()))
+                    else:
+                        unknown(start, start + marker.start(), "unmarked_prefix")
                     name = after
                     start += marker.start()
             else:
@@ -302,14 +331,13 @@ def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
     stop = note.start() if note else len(original)
     if note:
         notes.append(original[note.start():])
-    for segment in re.finditer(r"[^,;]+", original[:stop]):
-        start, end = segment.span()
+    def clause(start, end):
         while start < end and original[start].isspace():
             start += 1
         while end > start and original[end - 1].isspace():
             end -= 1
         if start == end:
-            continue
+            return
         misplaced = _MISPLACED.search(original, start, end)
         if misplaced:
             if original[start:misplaced.start()].strip():
@@ -318,7 +346,7 @@ def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
             unresolved.append(ev(misplaced.start(), misplaced.end(), "misplaced_flat_marker"))
             reasons.append("misplaced_flat_marker")
             numeric(misplaced.end(), end)
-            continue
+            return
         marker = _NUM_START.search(original, start, end)
         if marker:
             prefix_end = marker.start()
@@ -329,6 +357,18 @@ def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
             numeric(marker.start(), end)
         else:
             geographic(start, end)
+
+    for segment in re.finditer(r"[^,;]+", original[:stop]):
+        start, end = segment.span()
+        # Explicit inline abbreviated place markers after an already marked
+        # street/number can delimit another clause. Unknown prefixes stay raw.
+        for marker in _INLINE_PLACE.finditer(original, start, end):
+            prefix = original[start:marker.start()].strip()
+            if prefix and (_STREET.search(prefix) or _NUM_START.search(prefix)
+                           or _PLACE.fullmatch(prefix) or _FEDERAL.fullmatch(prefix)):
+                clause(start, marker.start())
+                start = marker.start()
+        clause(start, end)
 
     if (federal and fields["region"].state == "known"
             and fields["settlement"].state == "missing"
