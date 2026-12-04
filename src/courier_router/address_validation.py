@@ -11,7 +11,7 @@ from typing import Literal
 from .address_components import (
     AddressComponents, Component, Evidence, NamedPlace, normalize_name, parse_address,
 )
-from .gar_enrichment import Enrichment
+from .gar_enrichment import Enrichment, _street_key
 
 STRUCTURED_RESOLVER_VERSION = 8
 Relation = Literal["match", "missing_request", "missing_candidate", "conflict",
@@ -192,9 +192,19 @@ def _merge_areas(a: tuple[Component[NamedPlace], ...],
         index = next((i for i, old in enumerate(out)
                       if old.state == item.state == "known" and old.value == item.value), None)
         if index is None:
-            out.append(item)
-        else:
-            out[index] = _merge_component(out[index], item, "areas")
+            # One explicit area of the same role in each field, with different
+            # names, is contradictory provider evidence, not an omitted area.
+            if item.state == "known" and item.value:
+                left = [i for i, old in enumerate(a)
+                        if old.state == "known" and old.value and old.value.kind == item.value.kind]
+                right = [old for old in b if old.state == "known" and old.value
+                         and old.value.kind == item.value.kind]
+                if len(left) == len(right) == 1:
+                    index = left[0]
+            if index is None:
+                out.append(item)
+                continue
+        out[index] = _merge_component(out[index], item, "areas")
     return tuple(out)
 
 
@@ -221,7 +231,11 @@ def _name_relation(a: NamedPlace, b: NamedPlace, field: str) -> Relation:
     # Preserve exact spelling boundaries, numbers and roles; no token subsets.
     if a.kind is not None and b.kind is not None and a.kind != b.kind:
         return "conflict"
-    if a.name != b.name:
+    def key(place):
+        if field == "street" and place.kind is not None:
+            return _street_key(place.name, place.kind)
+        return normalize_name(place.name).translate(str.maketrans({"–": "-", "—": "-", "‑": "-", "‐": "-"}))
+    if key(a) != key(b):
         return "conflict"
     if a.kind == b.kind and a.kind is not None:
         return "match"
@@ -273,7 +287,8 @@ def _areas(request: tuple[Component[NamedPlace], ...],
     if any(c.state != "known" or c.value is None
            or c.value.kind not in ("microdistrict", "territory", "snt")
            for c in (*request, *candidate)):
-        result.append(ComponentComparison("areas", "ambiguous",
+        relation = "conflict" if any(c.state == "conflict" for c in (*request, *candidate)) else "ambiguous"
+        result.append(ComponentComparison("areas", relation,
                       tuple(e for c in request for e in c.evidence),
                       tuple(e for c in candidate for e in c.evidence)))
     return tuple(result)
@@ -351,6 +366,7 @@ def compare_address(request: AddressComponents, candidate: CandidateAddress,
         status = "review"
     else:
         status = "verified"
+        reasons.append("v2_components_match")
     return ValidationResult(status, tuple(dict.fromkeys(reasons)), comparisons, ambiguous)
 
 
