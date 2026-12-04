@@ -104,7 +104,7 @@ def test_parser_contract(case):
 def test_legacy_parallel_parser(case):
     # Compare both paths offline; different queries are not a validation
     # verdict. The unchanged COD-95 tests still assert actual legacy decisions.
-    from courier_router.geocode import normalize_address_input
+    from courier_router.geocode import _extract_house, normalize_address_input
 
     stop = SimpleNamespace(address_raw=case["address"], district=case["district"])
     original, zone = stop.address_raw, stop.district
@@ -114,6 +114,15 @@ def test_legacy_parallel_parser(case):
     query = render_query(parts)
     assert parts.house.state == "known"
     assert parts.street.state == "known"
+    legacy_house = _extract_house(legacy_before)
+    if case["id"] in {"range-exact", "range-partial"}:
+        assert legacy_house == "12"
+        assert parts.house.value == "12-14"
+    else:
+        assert legacy_house == parts.house.value
+    if case["id"] == "known-typo":
+        assert "комендантский" in legacy_before.lower()
+        assert parts.street.value.name == "коменданский"
     assert "кв" not in query.lower()
     assert zone.lower() not in query.lower()
     assert (stop.address_raw, stop.district) == (original, zone)
@@ -202,3 +211,38 @@ def test_empty_input_is_not_identity():
     parts = parse_address("", "Зона")
     assert all(c.state == "missing" for c in _components(parts))
     assert render_query(parts) == ""
+
+
+@pytest.mark.parametrize("address", [
+    "г Тестоград ул Учебная д12",
+    "ул Учебная д12 г Тестоград",
+    "ул Учебная г Тестоград д12",
+])
+def test_inline_explicit_roles(address):
+    parts = parse_address(address)
+    assert parts.settlement.value.name == "тестоград"
+    assert parts.street.value.name == "учебная"
+    assert parts.house.value == "12"
+    assert not parts.unresolved
+
+
+def test_stray_marker_does_not_erase_real_flat():
+    parts = parse_address("ул Учебная, кв8 д12 кв. д14")
+    assert parts.flat.value == "8"
+    assert parts.house.state == "conflict"
+    assert parts.house.alternatives == ("12", "14")
+    assert "misplaced_flat_marker" in parts.reason_codes
+
+
+def test_unproven_hierarchy_stays_ambiguous():
+    parts = parse_address("г Тестоград, пос Учебный, ул Учебная, д12")
+    assert parts.settlement.state == "ambiguous"
+    assert {v.name for v in parts.settlement.alternatives} == {"тестоград", "учебный"}
+    assert not parts.parent_localities
+
+
+def test_unknown_delivery_fragment_is_not_a_street_name():
+    parts = parse_address("ул Учебная телефон неизвестен, д12")
+    assert parts.street.state == "missing"
+    assert parts.unresolved
+    assert "телефон" not in render_query(parts)
