@@ -545,11 +545,17 @@ def validate_yandex_candidate(address: str, result, *, courier_zone: str = "", e
     if isinstance(result, GeocodingError):
         return lookup_failure(result.code)
     if isinstance(result, Exception):
-        return lookup_failure("internal_error")
+        from .diagnostics import error_reason
+        return lookup_failure(error_reason(result))
+    if (not isinstance(getattr(result, "title", None), str)
+            or not isinstance(getattr(result, "subtitle", None), str)
+            or type(getattr(result, "is_house", None)) is not bool):
+        return lookup_failure("extraction")
     request = parse_address(address, courier_zone)
     card = ProviderCard(title=result.title, subtitle=result.subtitle,
-                        is_house=result.is_house, lat=result.lat, lon=result.lon,
-                        provider_ref=result.url)
+                        is_house=result.is_house, lat=getattr(result, "lat", None),
+                        lon=getattr(result, "lon", None),
+                        provider_ref=getattr(result, "url", None))
     return compare_address(request, parse_candidate(card), enrichment)
 
 
