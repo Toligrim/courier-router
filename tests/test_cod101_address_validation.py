@@ -236,3 +236,21 @@ def test_diagnostics_schema_and_allowlist_keep_evidence_private():
 def test_legacy_cache_version_remains_separate():
     assert RESOLVER_VERSION == 7
     assert STRUCTURED_RESOLVER_VERSION == 8
+
+def test_malformed_provider_card_and_transport_error():
+    malformed = replace(card("Учебная улица, 12"), subtitle=None)
+    result = validate_yandex_candidate(SPB + "12", malformed)
+    assert result.status == "technical_error" and result.reason_codes == ("technical_error", "extraction")
+    timeout = validate_yandex_candidate(SPB + "12", TimeoutError("PRIVATE synthetic detail"))
+    assert timeout.status == "technical_error" and timeout.reason_codes == ("technical_error", "timeout")
+    assert "PRIVATE" not in repr(timeout)
+
+
+def test_line_alias_parser_preserves_original_and_offsets():
+    raw = "Санкт-Петербург, 15-я линия В.О., д 12"
+    parts = parse_address(raw)
+    assert parts.original == raw
+    assert parts.street.value == NamedPlace("линия", "15-я в.о.")
+    e = parts.street.evidence[0]
+    assert raw[slice(*e.span)] == e.raw == "15-я линия В.О."
+    assert not parts.unresolved
