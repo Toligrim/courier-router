@@ -177,7 +177,7 @@ def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
 
     def geographic(start: int, end: int) -> None:
         raw = original[start:end]
-        if _FEDERAL.fullmatch(raw):
+        if _FEDERAL.fullmatch(raw) or re.fullmatch(r"(?:г|город)\.?\s+(?:спб|санкт\s*[-–—]\s*петербург)", raw, re.I):
             put("region", NamedPlace("federal_city", "санкт-петербург"),
                 start, end, "federal_city")
             federal.append(ev(start, end, "federal_city"))
@@ -185,6 +185,11 @@ def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
         if normalize_name(raw) == "ло":
             put("region", NamedPlace("oblast", "ленинградская область"),
                 start, end, "region_alias")
+            return
+        prefix_republic = re.fullmatch(r"республика\s+(.+)", raw, re.I)
+        if prefix_republic and _safe_name(prefix_republic[1]):
+            put("region", NamedPlace("republic", "республика " + normalize_name(prefix_republic[1])),
+                start, end, "region_prefix")
             return
         match = _REGION.fullmatch(raw)
         if match:
@@ -250,6 +255,13 @@ def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
                     end = tail_pos
                     name = tail[1]
             named("street", kind, name, start, end, "street_marker")
+            return
+        street = fields["street"]
+        if (not markers and _VALUE.fullmatch(raw) and street.state == "known"
+                and fields["house"].state == "missing" and not unresolved
+                and street.evidence[-1].span is not None
+                and re.fullmatch(r"[\s,;]+", original[street.evidence[-1].span[1]:start])):
+            put("house", normalize_number(raw), start, end, "bare_house", "supported")
             return
         if not markers and re.search(r"[0-9]", raw) and fields["house"].state == "missing":
             evidence = ev(start, end, "ambiguous_numeric_fragment")
