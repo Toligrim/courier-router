@@ -14,6 +14,7 @@ from courier_router.address_dictionary import AddressDictionary
 from courier_router.fns_import import file_hash, validate_dictionary
 from courier_router import fns_update as updater
 from courier_router.gar_enrichment import GarSnapshot, enrich_address
+from courier_router.geocode import normalize_address_input
 
 
 @pytest.fixture
@@ -135,7 +136,7 @@ def test_context_matrix(typed_root, case_id, address, target_id, status, record_
     if status == "exact_partial_context":
         assert enriched.unverified_areas == parts.areas
         assert enriched.effective.areas == parts.areas
-    legacy = AddressDictionary.open_current(typed_root).normalize(address)
+    legacy = AddressDictionary.open_current(typed_root).normalize(normalize_address_input(address))
     record_property("case_id", case_id)
     record_property("expected_street_id", str(target_id))
     record_property("legacy_status", legacy.status)
@@ -150,7 +151,7 @@ def test_synthetic_accuracy_summary(typed_root, record_property):
     counts = {name: {"correct": 0, "wrong_proposal": 0, "missed": 0, "safe_abstention": 0}
               for name in ("legacy", "v2")}
     for _, address, target, _ in MATRIX:
-        observed = {"legacy": legacy.normalize(address).object_id,
+        observed = {"legacy": legacy.normalize(normalize_address_input(address)).object_id,
                     "v2": enrich_address(parse_address(address), typed).street_object_id}
         for name, actual in observed.items():
             bucket = ("safe_abstention" if target is None else "missed") if actual is None else (
