@@ -1,7 +1,9 @@
 # Локальная установка и разработка
 
 Рабочая машина используется для Git, разработки и изолированных проверок.
-Постоянные серверные окружения размещаются на VPS; см. [ops/README.md](ops/README.md).
+Production размещается на VPS. На Raspberry Pi 5 планируется отдельный DEV-сервис
+с собственным релизом и данными; см. [ops/README.md](ops/README.md) и
+[проектную схему DEV](docs/DEV_DEPLOYMENT.md).
 Требования Python и пакетов определяет `pyproject.toml`. Для PDF нужны Poppler
 и Tesseract с русским языком, для Яндекс Карт — Playwright Chromium.
 Docker нужен только для необязательного локального OSRM.
@@ -22,6 +24,9 @@ git status --short
 Перед работой сверьте ветку и полный SHA с GitHub.
 
 ## 2. Создать виртуальное окружение
+
+Следующие команды — обычная локальная установка, не pinned release build.
+Для DEV/release используйте [воспроизводимую сборку](docs/BUILD_REPRODUCIBILITY.md).
 
 ```bash
 python3.13 -m venv .venv
@@ -186,7 +191,8 @@ pytest -q
 
 Для локального запуска см. [WEB_DEPLOYMENT.md](WEB_DEPLOYMENT.md). Постоянный
 веб-сервис и его обновления описаны в [ops/README.md](ops/README.md).
-Не устанавливайте серверные systemd-службы на рабочую машину.
+Не устанавливайте production-службы на рабочую машину. DEV на Raspberry Pi
+разворачивается отдельно от рабочего checkout по согласованному плану.
 
 ## Важные ограничения
 
