@@ -14,7 +14,7 @@ State = Literal["known", "missing", "ambiguous", "conflict", "absent"]
 Confidence = Literal["explicit", "supported", "uncertain", "none"]
 T = TypeVar("T")
 SCHEMA_VERSION = 1
-PARSER_VERSION = 1
+PARSER_VERSION = 2
 
 
 @dataclass(frozen=True)
