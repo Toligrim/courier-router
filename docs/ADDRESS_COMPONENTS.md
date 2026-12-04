@@ -462,3 +462,25 @@ BUILD_REPRODUCIBILITY.md, REGRESSION_CORPUS.md и QUALITY_BASELINE.md
 с теми же 17 исключёнными legacy OCR items; никаких реальных provider
 calls. Identity/validation/GAR/cache и migration gates остаются задачами
 COD-100–109; live gate COD-115.
+
+### Offline-проверка и follow-up (04.12.2026)
+
+Фактически проверенный SHA `a3d0b8b03408e5ec0ede1cb6d4025cbdbd987900`:
+ARM64, CPython 3.13.14, 39 third-party pins COD-97, Bubblewrap
+--unshare-net. Compileall и pip check PASS; COD-99 85 PASS, COD-95 address
+contract 27 PASS/4 XFAIL, full permitted 600 PASS/7 XFAIL/17 deselected,
+0 неожиданных FAIL/XPASS, exit 0. Все пять SHA-256 приложений к COD-99
+и ID контрактных тестов в JUnit независимо сверены. Четыре известные
+ошибки resolver V1 остаются, новый парсер не подключён к pipeline.
+17 legacy OCR cases остаются непроверенными до COD-113.
+
+Независимый review выявил дополнительную неоднозначность границ:
+`ул Учебная Ленинградская обл, д 12` ранее могла интерпретироваться как
+единое имя региона. Follow-up запрещает склеивать разные явные
+географические роли в имя региона/административного района; сохраняет
+весь фрагмент в unresolved с исходным span и правилом
+unresolved_geography_boundary. Не пытается угадать разделение. Добавлены
+шесть синтетических регрессий. Ожидается 91 PASS для COD-99 и 606
+PASS/7 XFAIL/17 deselected для полной suite, но новый SHA ещё не проверен.
+Повторить offline-прогон до ready/merge. Live и benchmark нового
+интегрированного pipeline остаются воротами COD-115.
