@@ -275,7 +275,7 @@ def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
             # A bare number after an explicit street is accepted only when the
             # remaining name has no other digits and the house is not specified.
             tail = re.fullmatch(r"(.+?)\s+(" + _NUMBER + r")", name, re.I)
-            if (tail and not re.search(r"[0-9]", tail[1]) and
+            if (tail and _safe_name(tail[1]) and not re.search(r"[0-9]", tail[1]) and
                     fields["house"].state == "missing" and
                     not any(c.isdigit() for c in raw[:marker.start()] if after)):
                 tail_pos = original.rfind(tail[2], start, end)
@@ -304,6 +304,12 @@ def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
                 pos += 1
             if pos == end:
                 break
+            misplaced = _MISPLACED.match(original, pos, end)
+            if misplaced:
+                unresolved.append(ev(pos, misplaced.end(), "misplaced_flat_marker"))
+                reasons.append("misplaced_flat_marker")
+                pos = misplaced.end()
+                continue
             match = _NUM_MARK.match(original, pos, end) or _LIT_MARK.match(original, pos, end)
             if not match:
                 unknown(pos, end)
@@ -339,15 +345,9 @@ def parse_address(original: str, courier_zone: str = "") -> AddressComponents:
         if start == end:
             return
         misplaced = _MISPLACED.search(original, start, end)
-        if misplaced:
-            if original[start:misplaced.start()].strip():
-                geographic(start, len(original[:misplaced.start()].rstrip()))
-            # A misplaced label is known non-geographic evidence, not a locality.
-            unresolved.append(ev(misplaced.start(), misplaced.end(), "misplaced_flat_marker"))
-            reasons.append("misplaced_flat_marker")
-            numeric(misplaced.end(), end)
-            return
         marker = _NUM_START.search(original, start, end)
+        if misplaced and (not marker or misplaced.start() < marker.start()):
+            marker = misplaced
         if marker:
             prefix_end = marker.start()
             while prefix_end > start and original[prefix_end - 1].isspace():
