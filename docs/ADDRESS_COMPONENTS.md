@@ -421,3 +421,44 @@ COD-115 — quality/performance gates. Не считать существующ�
 В COD-98 приёмка — наличие непротиворечивой спецификации, decision table,
 проверка ссылок/структуры fixtures и согласование интерфейса для COD-99.
 Runtime tests/parser/validation/key implementation не входят в задачу.
+
+
+## 8. COD-99 — реализация парсера (candidate)
+
+Модуль [address_components.py](../src/courier_router/address_components.py):
+`parse_address(original, courier_zone="")`, `parse_stop(stop)` (read-only
+адаптер), `normalize_name`, `normalize_number`, `render_query(parts)`.
+Schema version=1, parser version=1. Только standard library; legacy
+normalizer, resolver, кэш, Stop, импорт, диагностические схемы и вызовы
+провайдеров не изменены. В рабочий pipeline модуль пока не подключён.
+
+Парсер сохраняет исходную строку, зону, spans/evidence, повторные и
+конфликтующие компоненты, неизвестные фрагменты и детали доставки.
+Явные типы и составные номера обрабатываются ограниченной грамматикой;
+нераспознанные границы не заполняются догадками. Федеральный город —
+отдельный субъект, явное вложенное поселение не заменяется им.
+Неоднозначные сочетания разнотипных locality сохраняются как alternatives,
+не образуют выдуманную цепочку parent_localities. Произвольные вложенные
+иерархии без однозначного синтаксиса требуют последующего обогащения
+COD-100. Не исправлять орфографию улиц или географические имена на этом
+этапе. Квартиры, офисы, подъезд, этаж, комментарии, зона и unresolved
+не включаются в render_query. Query — offline representation распознанной
+части; неполная строка не означает, что её можно отправлять провайдеру
+или использовать для ключа/маршрута. Evidence и исходный текст приватны.
+
+[Тесты COD-99](../tests/test_cod99_address_components.py) используют все
+25 parser vectors COD-98 и все 31 синтетических input COD-95, сравнивают
+legacy normalization/house extraction без изменения старых ожиданий.
+Дополнительные проверки: детерминизм, offsets, NFC/idempotence, round-trip
+географической проекции разрешённых компонентов, компактные номера,
+сохранность деталей доставки, различение похожих символов, конфликт
+и неоднозначная вложенность. Старый resolver contract остаётся в
+test_cod95_regressions.py; четыре известных XFAIL адресного resolver
+не снимаются до выполнения соответствующих задач.
+
+До фактического offline pytest на exact candidate SHA это реализация и
+тесты, а не измеренный PASS. Полный разрешённый suite запускать по
+BUILD_REPRODUCIBILITY.md, REGRESSION_CORPUS.md и QUALITY_BASELINE.md
+с теми же 17 исключёнными legacy OCR items; никаких реальных provider
+calls. Identity/validation/GAR/cache и migration gates остаются задачами
+COD-100–109; live gate COD-115.
