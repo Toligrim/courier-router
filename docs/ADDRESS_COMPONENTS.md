@@ -495,3 +495,18 @@ Resources. 17 legacy OCR cases не проверены (COD-113); четыре
 не выполнялся. Последующий documentation-only commit не требует
 повторения pytest при неизменных исходниках/тестах.
 Live и benchmark интегрированного pipeline остаются воротами COD-115.
+
+
+## COD-100 — GAR evidence (04.12.2026)
+
+Реализация `GarSnapshot` и `enrich_address` находится в
+[gar_enrichment.py](../src/courier_router/gar_enrichment.py); политика,
+формат typed snapshot, границы unknown/ambiguous/conflict, совместимость
+и оценка импорта домов — [FNS_DICTIONARY.md](FNS_DICTIONARY.md#cod-100--типизированный-контекст-v2-04122026).
+Original не изменяется; effective отличается только street evidence либо
+узкой supported коррекцией улицы. Неизвестные дополнительные areas
+сохраняются в unverified_areas. Street object ID не является building ID.
+Старый flat snapshot не даёт typed evidence. Ни provider query, ни
+resolver, ни cache ещё не переключены; COD-101/102/109 не реализованы.
+Фактические измерения точности street evidence — offline JUnit матрица
+COD-100 после проверки точного candidate SHA.
