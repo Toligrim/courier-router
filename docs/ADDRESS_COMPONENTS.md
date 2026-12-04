@@ -480,7 +480,18 @@ contract 27 PASS/4 XFAIL, full permitted 600 PASS/7 XFAIL/17 deselected,
 географические роли в имя региона/административного района; сохраняет
 весь фрагмент в unresolved с исходным span и правилом
 unresolved_geography_boundary. Не пытается угадать разделение. Добавлены
-шесть синтетических регрессий. Ожидается 91 PASS для COD-99 и 606
-PASS/7 XFAIL/17 deselected для полной suite, но новый SHA ещё не проверен.
-Повторить offline-прогон до ready/merge. Live и benchmark нового
-интегрированного pipeline остаются воротами COD-115.
+шесть синтетических регрессий.
+
+Повторный фактический offline-прогон на SHA
+`7a66ff9d46fb4686cc2a40ac8e078ef64c5fe16f`: COD-99 91 PASS,
+COD-95 27 PASS/4 XFAIL, full permitted 606 PASS/7 XFAIL/17 deselected,
+0 FAIL/XPASS, pip check и compileall PASS; все exits 0.
+ARM64 CPython 3.13.14, 39 third-party pins, Bubblewrap --unshare-net.
+JUnit xunit1; все 5 SHA-256 артефактов, 25 parser IDs, 31 legacy IDs
+и 6 follow-up cases независимо сверены. Единственное предупреждение
+Starlette/httpx deprecation. Артефакты и точные исключения в COD-99
+Resources. 17 legacy OCR cases не проверены (COD-113); четыре
+известных отклонения V1 resolver остались. Независимый повтор на Pi
+не выполнялся. Последующий documentation-only commit не требует
+повторения pytest при неизменных исходниках/тестах.
+Live и benchmark интегрированного pipeline остаются воротами COD-115.
