@@ -54,7 +54,8 @@ venv, Playwright Chromium ARM64 cache, Poppler и Tesseract rus+eng.
 Не использовать production DB, uploads, историю, cookie secret, writable
 dictionary или учётные записи. Согласованное исключение: общий `ORS_API_KEY`
 для DEV и production; остальные credentials раздельны. Квота ORS общая,
-production имеет приоритет. Значения ключей не выводить и не хранить в Git. Все пути конфигурации — явные абсолютные:
+production имеет приоритет. Значения ключей не выводить и не хранить в Git.
+Все пути конфигурации — явные абсолютные:
 DB_PATH, WEB_USERS_PATH, WEB_RUNS_PATH, ADDRESS_DICTIONARY_DIR,
 COURIER_LOG_FILE, PLAYWRIGHT_BROWSERS_PATH. Новый WEB_SESSION_SECRET.
 Сервису — только необходимые права на запись, read-only release, UMask=0077,
@@ -84,17 +85,17 @@ DEV. Специального proxy, доменного allowlist или гар�
 
 При следующем разрешённом обновлении:
 
-1. COD-92: завершить review архитектуры; COD-93: воспроизводимая сборка и проверки.
-   Согласовать hostname, Access identity, права создания ресурсов и отдельные
-   credentials/квоты внешних API с учётом согласованного общего ORS key.
-   Проверить отсутствие конфликтов.
+1. Сверить exact текущий и согласованный candidate SHA, состояние DEV,
+   ресурсы, конфигурацию и резервные копии. Использовать процесс сборки COD-93;
+   существующие hostname, Access, Tunnel и общий ORS key сохранять, если
+   обновление не требует отдельно согласованного изменения.
 2. Собрать pinned release, новый venv и browser cache; проверить зависимости,
    импорт исходников, pip check, pytest и синтетический offline pipeline.
    Не использовать GitHub Actions. Пакеты ОС менять только в согласованном scope.
-3. Подготовить отдельные каталоги, env, пользователя и unit. Запустить origin
-   только на loopback; проверить /health, login, ожидаемый release SHA и права.
-4. Создать Access application/policy, отдельный tunnel/connector; только после
-   этого опубликовать hostname с origin-side JWT validation и cache bypass.
+3. Сохранить DEV env, данные и предыдущий релиз. Переключить только DEV unit
+   на согласованный релиз; проверить loopback, /health, login, SHA и права.
+4. Проверить существующие Access policy, Tunnel, JWT validation и cache bypass.
+   Не пересоздавать инфраструктуру при обычном обновлении приложения.
    Секреты не помещать в аргументы/логи/публичную документацию; использовать
    защищённые файлы или поддерживаемый механизм systemd credentials.
 5. Проверить HTTPS с iPhone при действующем VLESS:
