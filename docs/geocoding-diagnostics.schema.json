@@ -52,27 +52,132 @@
           "reason_codes": {
             "type": "array",
             "items": {
-              "type": "string",
-              "pattern": "^[a-z_]+$"
+              "enum": [
+                "administrative_tokens_missing",
+                "alias_hit",
+                "block_match",
+                "block_mismatch",
+                "block_missing",
+                "blocked",
+                "cache_refresh",
+                "candidate_not_house",
+                "candidate_score_below_verified",
+                "candidate_selected",
+                "city_match",
+                "city_mismatch",
+                "coarse_precision",
+                "coordinates_missing",
+                "diagnostics_error",
+                "extraction",
+                "final_cache_hit",
+                "geocode_error",
+                "geometry_error",
+                "house_letter_diff",
+                "house_match",
+                "house_mismatch",
+                "house_missing",
+                "http_error",
+                "internal_error",
+                "legacy_evidence_unavailable",
+                "litera_match",
+                "litera_mismatch",
+                "litera_missing",
+                "locality_match",
+                "locality_mismatch",
+                "locality_tokens_missing",
+                "low_confidence",
+                "low_match_score",
+                "matrix_error",
+                "normalization_ambiguous",
+                "normalization_corrected",
+                "normalization_exact",
+                "normalization_missing_locality",
+                "normalization_not_found",
+                "normalization_unavailable",
+                "normalization_unchanged",
+                "normalization_unknown_locality",
+                "normalization_unparsed",
+                "not_attempted",
+                "not_found",
+                "outside_expected_area",
+                "override_allowed",
+                "parse_error",
+                "prefix_locality_tokens_missing",
+                "provider_attempt",
+                "provider_result",
+                "raw_cache_hit",
+                "raw_cache_miss",
+                "raw_cache_retry_miss",
+                "raw_cache_stale",
+                "region_match",
+                "region_mismatch",
+                "render_error",
+                "solver_error",
+                "solver_infeasible",
+                "street_conflict",
+                "street_fuzzy_match",
+                "street_match",
+                "street_mismatch",
+                "street_tokens_incomplete",
+                "strong_mismatch",
+                "structure_match",
+                "structure_mismatch",
+                "structure_missing",
+                "technical_error",
+                "timeout",
+                "transport_error",
+                "unavailable"
+              ]
             },
             "uniqueItems": true
           },
           "source": {
-            "type": [
-              "string",
-              "null"
+            "enum": [
+              "alias",
+              "cache",
+              "yandex",
+              "dadata",
+              "nominatim",
+              "yandex:cache-refresh",
+              "dadata:cache-refresh",
+              "nominatim:cache-refresh",
+              "yandex_fallback",
+              "yandex_crosscheck",
+              "dadata+openai",
+              "dadata+anthropic",
+              "yandex+openai",
+              "yandex+anthropic",
+              "nominatim+openai",
+              "nominatim+anthropic",
+              null
             ]
           },
           "provider": {
-            "type": [
-              "string",
-              "null"
+            "enum": [
+              "yandex",
+              "yandex_maps",
+              "dadata",
+              "dadata_suggest",
+              "dadata_clean",
+              "nominatim",
+              "ors",
+              "osrm",
+              "alias",
+              "config",
+              "stub",
+              null
             ]
           },
           "resolver_status": {
-            "type": [
-              "string",
-              "null"
+            "enum": [
+              "verified",
+              "review",
+              "strong_mismatch",
+              "alias",
+              "not_found",
+              "ambiguous",
+              "unresolved",
+              null
             ]
           },
           "resolver_version": {
@@ -94,15 +199,28 @@
             ]
           },
           "dictionary_version": {
-            "type": [
-              "string",
-              "null"
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9]{8}(?:-[a-f0-9]{8,64})?$"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "normalization_status": {
-            "type": [
-              "string",
-              "null"
+            "enum": [
+              "unchanged",
+              "unavailable",
+              "unparsed",
+              "unknown_locality",
+              "missing_locality",
+              "exact",
+              "not_found",
+              "ambiguous",
+              "corrected",
+              null
             ]
           },
           "candidate_count": {
@@ -124,9 +242,18 @@
             ]
           },
           "precision": {
-            "type": [
-              "string",
-              "null"
+            "enum": [
+              "exact",
+              "nearest_house",
+              "house",
+              "number",
+              "verified",
+              "unknown",
+              "street",
+              "settlement",
+              "city",
+              "district",
+              null
             ]
           },
           "redacted": {

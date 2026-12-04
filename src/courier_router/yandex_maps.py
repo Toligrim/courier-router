@@ -16,7 +16,7 @@ import logging
 import time
 from dataclasses import dataclass
 from .address_dictionary import street_conflict
-from .diagnostics import log_event, safe_url
+from .diagnostics import log_event
 from .errors import GeocodingError
 
 os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", os.path.expanduser("~/.cache/ms-playwright"))

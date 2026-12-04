@@ -2521,7 +2521,10 @@ def create_app(session_secret: str | None = None) -> FastAPI:
                             if child.is_dir() and not child.is_symlink():
                                 shutil.rmtree(child, ignore_errors=True)
                             else:
-                                child.unlink(missing_ok=True)
+                                try:
+                                    child.unlink(missing_ok=True)
+                                except OSError:
+                                    log_event("diagnostics.cleanup.failed", level=40, exc_info=True)
                     else:
                         shutil.rmtree(folder, ignore_errors=True)
                 return HTMLResponse(_home_page(user, f"{user_error(exc)}\nНомер ошибки: {request.state.request_id}"), status_code=400)

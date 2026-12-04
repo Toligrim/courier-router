@@ -3,7 +3,8 @@
 JSON Lines, schema_version=1. Логи содержат структурированные события без
 текста адресов, кандидатов, URL, телефонов, заказов, исходников и сообщений
 исключений. Traceback содержит только классы исключений, имена функций и
-номера строк. Не публикуйте журналы: старые файлы могут содержать прежние
+номера строк. Это схема событий приложения, не сторонних access/debug logs.
+Не включайте debug/HTTP wire logging. Не публикуйте журналы: старые файлы могут содержать прежние
 данные. Путь задаётся COURIER_LOG_FILE; отдельные журналы DEV и production.
 Файлы 0600. Не менять production без согласования.
 
@@ -29,7 +30,7 @@ http_error, transport_error, not_found, internal_error). Solver infeasible
 
 Перед матрицей/оптимизацией сохраняются:
 - geocoding-report.json — совместимый приватный V1 отчёт с данными маршрута;
-  не публиковать, не использовать как журнал. Сохраняется после успешного
+  не публиковать, не использовать как журнал; атомарная запись 0600. Сохраняется после успешного
   геокодирования остановок, даже если depot/ORS/solver/render затем ошибутся.
 - geocoding-diagnostics.json — безопасный структурированный JSON,
   атомарная замена, 0600, schema_version=1, request_id, run_id, complete,
@@ -54,7 +55,7 @@ house_mismatch, block_missing, structure_mismatch,
 administrative_tokens_missing, locality_tokens_missing и другие.
 Отсутствующее слово locality НЕ доказывает явный конфликт (COD-101).
 Старый cache без evidence — legacy_evidence_unavailable; не пересчитывать
-его только ради логов. alias_hit/final_cache_hit/cache_refresh/provider_result
+его только ради логов. alias_hit/final_cache_hit/cache_refresh/provider_result/provider_attempt
 показывают источник; отдельные batch события raw_cache_hit/miss/stale/retry
 не привязаны к одной строке. candidate_count — число сохранённых кандидатов,
 не количество всех результатов Яндекса. Никаких изменений правил доверия,

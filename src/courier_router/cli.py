@@ -15,7 +15,7 @@ from .routing import ORSRouter, OSRMRouter, RETRYABLE_ROUTING_STATUS
 from .storage import Storage
 from .address_dictionary import AddressDictionary, NORMALIZER_VERSION
 from .diagnostics import (configure_logging, log_event, log_context, stage, correlation,
-                          error_reason, reason_codes, safe_fields, write_diagnostic_report)
+                          error_reason, reason_codes, safe_fields, write_diagnostic_report, write_private_json)
 from .errors import GeocodingError, TableError
 
 
@@ -77,14 +77,16 @@ def route_geometry(router, coords):
         if status not in RETRYABLE_ROUTING_STATUS:
             raise
         detail = f"HTTP {status}"
-    except httpx.TransportError:
+        failure = "http_error"
+    except httpx.TransportError as exc:
         detail = "сетевая ошибка"
+        failure = error_reason(exc)
 
     warning = (
         f"Не удалось получить дорожную геометрию ({detail}); на карте показаны "
         "прямые линии между точками. Порядок и ETA рассчитаны по дорожной матрице."
     )
-    log_event("routing.geometry.fallback", stage_code="geometry_error")
+    log_event("routing.geometry.fallback", stage_code="geometry_error", reason=failure)
     return list(coords), warning
 
 
@@ -208,15 +210,22 @@ def _stop_diagnostic(s, source, outcome, extra_reason=None, *, geocoder=None):
     normalization = resolver.get("normalization")
     if not isinstance(normalization, dict):
         normalization = {}
+    is_yandex = isinstance(geocoder, YandexMapsGeocoder)
+    if geo is None and is_yandex:
+        # Reuse completed normalization evidence; never retry the provider for logs.
+        prepared = geocoder._normalizations.get(s.address_raw)
+        if prepared is not None:
+            normalization = prepared.as_dict()
     # Some pre-existing cache entries have no component-level evidence.
     reasons = reason_codes(resolver.get("reasons", []))
     if geo is not None and not reasons and source != "alias":
         reasons.append("legacy_evidence_unavailable")
     if source:
         reasons.append("alias_hit" if source == "alias" else "final_cache_hit" if source == "cache"
-                       else "cache_refresh" if source.endswith(":cache-refresh") else "provider_result")
+                       else "cache_refresh" if source.endswith(":cache-refresh")
+                       else "provider_result" if geo is not None else "provider_attempt")
     status = normalization.get("status")
-    if status:
+    if isinstance(status, str):
         reasons.append("normalization_" + status)
     if extra_reason:
         reasons.append(extra_reason)
@@ -232,11 +241,11 @@ def _stop_diagnostic(s, source, outcome, extra_reason=None, *, geocoder=None):
     candidates = resolver.get("candidates")
     return safe_fields({
         "source_row": s.source_row, "source": source, "outcome": outcome,
-        "provider": getattr(geo, "provider", None),
+        "provider": getattr(geo, "provider", "yandex" if is_yandex else None),
         "resolver_status": resolver.get("status"),
-        "resolver_version": resolver.get("version"),
-        "normalizer_version": resolver.get("normalizer_version"),
-        "dictionary_version": resolver.get("dictionary_version"),
+        "resolver_version": resolver.get("version", RESOLVER_VERSION if geo is None and is_yandex else None),
+        "normalizer_version": resolver.get("normalizer_version", NORMALIZER_VERSION if geo is None and is_yandex else None),
+        "dictionary_version": resolver.get("dictionary_version", geocoder.dictionary_version if geo is None and is_yandex else None),
         # Current raw-cache policy version, not a claim about a legacy final-cache card.
         "extractor_version": _YANDEX_EXTRACTOR_VERSION if isinstance(geocoder, YandexMapsGeocoder) else None,
         "normalization_status": status,
@@ -282,9 +291,9 @@ def geocode_stops(c, stops, store, allow_low_confidence=False, *, geocoder=None,
                 s.geo = cached
                 source = "cache"
             else:
+                source = c.geocoder if not cached else f"{c.geocoder}:cache-refresh"
                 try:
                     s.geo = g.geocode(s.address_raw, s.district)
-                    source = c.geocoder if not cached else f"{c.geocoder}:cache-refresh"
                 except Exception as first:
                     fallback = None
                     if c.geocoder != "yandex" and getattr(c, "yandex_crosscheck", False):
@@ -570,44 +579,40 @@ def _cmd_plan(args):
     out.mkdir(parents=True, exist_ok=True)
     safe_path = out / "geocoding-diagnostics.json"
     diagnostic_rows = {}
-    complete = False
-    store = Storage(c.db_path)
+    store = None
     try:
-        with stage("parse", file_type=Path(args.xlsx).suffix.lower()):
-            try:
-                stops = read_table(args.xlsx, c.default_service_min)
-            except ValueError as exc:
-                raise TableError(str(exc)) from exc
-            diagnostic_rows = {s.source_row: {"source_row": s.source_row,
-                               "outcome": "not_attempted", "reason_codes": ["not_attempted"]}
-                               for s in stops}
-            log_event("table.parsed", stop_count=len(stops))
-        with stage("geocode", provider=c.geocoder):
-            g = get_geocoder(c)
-            report = geocode_stops(c, stops, store, allow_low_confidence=args.allow_low_confidence,
-                                   geocoder=g, diagnostic_rows=diagnostic_rows)
-            complete = True
-    except Exception:
-        # Preserve the original exception if saving a failed attempt also fails.
         try:
-            write_diagnostic_report(safe_path, diagnostic_rows.values(), complete=False)
+            with stage("parse", file_type=Path(args.xlsx).suffix.lower()):
+                try:
+                    stops = read_table(args.xlsx, c.default_service_min)
+                except ValueError as exc:
+                    raise TableError(str(exc)) from exc
+                diagnostic_rows = {s.source_row: {"source_row": s.source_row,
+                                   "outcome": "not_attempted", "reason_codes": ["not_attempted"]}
+                                   for s in stops}
+                log_event("table.parsed", stop_count=len(stops))
+            with stage("geocode", provider=c.geocoder):
+                store = Storage(c.db_path)
+                g = get_geocoder(c)
+                report = geocode_stops(c, stops, store, allow_low_confidence=args.allow_low_confidence,
+                                       geocoder=g, diagnostic_rows=diagnostic_rows)
         except Exception:
-            log_event("diagnostics.report.failed", level=40, exc_info=True, stage_code="diagnostics_error")
-        raise
-    else:
+            # Preserve the original exception if saving a failed attempt also fails.
+            try:
+                write_diagnostic_report(safe_path, diagnostic_rows.values(), complete=False)
+            except Exception:
+                log_event("diagnostics.report.failed", level=40, exc_info=True, stage_code="diagnostics_error")
+            raise
         with stage("diagnostics"):
-            write_diagnostic_report(safe_path, diagnostic_rows.values(), complete=complete)
+            write_diagnostic_report(safe_path, diagnostic_rows.values(), complete=True)
             # Original private report remains compatible with V1 consumers.
-            (out/"geocoding-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    finally:
-        if not complete or sys.exc_info()[0] is not None:
-            store.con.close()
-
-    try:
+            write_private_json(out/"geocoding-report.json", report)
+        # Yandex depot lookup still needs the same open cache connection.
         with stage("depot", provider=c.geocoder):
             d = depot(c, g)
     finally:
-        store.con.close()
+        if store is not None:
+            store.con.close()
     coords = [(d.lat,d.lon)] + [(s.geo.lat,s.geo.lon) for s in stops]
     with stage("routing_matrix", provider=c.router, point_count=len(coords)):
         router = get_router(c)

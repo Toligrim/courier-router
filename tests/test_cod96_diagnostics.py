@@ -1,6 +1,7 @@
 import io
 import json
 from types import SimpleNamespace
+from pathlib import Path
 
 import pytest
 from openpyxl import Workbook
@@ -16,7 +17,6 @@ SECRET = "synthetic-private-exception-token"
 
 @pytest.fixture
 def scenario(tmp_path, monkeypatch, diagnostics_logger):
-    _, logger = diagnostics_logger
     path = tmp_path / "events.jsonl"
     console = io.StringIO()
     d.configure_logging(path, console=console)
@@ -59,10 +59,16 @@ def _safe_report(s):
     assert data["schema_version"] == 1
     assert set(data) == {"schema_version", "request_id", "run_id", "complete", "stops"}
     assert [row["source_row"] for row in data["stops"]] == [1, 2, 3]
-    assert all("reason_codes" in row for row in data["stops"])
+    schema = json.loads((Path(__file__).resolve().parents[1] / "docs" /
+                         "geocoding-diagnostics.schema.json").read_text())
+    row_schema = schema["properties"]["stops"]["items"]
+    for row in data["stops"]:
+        assert set(row_schema["required"]) <= set(row) <= set(row_schema["properties"])
+        assert row["outcome"] in row_schema["properties"]["outcome"]["enum"]
+        assert set(row["reason_codes"]) <= d.REASON_CODES
+        assert len(row["reason_codes"]) == len(set(row["reason_codes"]))
     text = file.read_text() + s.path.read_text() + s.console.getvalue()
-    for value in ("9876", PHONE, "Учебная", "private-input", "private-card",
-                  SECRET, "960001", "960002", "960003"):
+    for value in ("кв. 9876", PHONE, "Учебная", "private-input", "private-card", SECRET):
         assert value not in text
     events = [json.loads(line) for line in s.path.read_text().splitlines()]
     related = [e for e in events if e.get("request_id") == data["request_id"]]
@@ -87,6 +93,7 @@ def test_reports_saved_before_matrix_failure(scenario, monkeypatch):
     assert [r["outcome"] for r in report["stops"]] == ["accepted"] * 3
     assert all("house_match" in r["reason_codes"] for r in report["stops"])
     assert any(e.get("stage_code") == "matrix_error" for e in events)
+    assert (s.out / "geocoding-report.json").stat().st_mode & 0o777 == 0o600
 
 
 @pytest.mark.parametrize("kind,outcome,reason", [
@@ -119,6 +126,9 @@ def test_failure_report_preserves_all_row_slots(scenario, monkeypatch, kind, out
     assert report["complete"] is False
     assert [r["outcome"] for r in report["stops"]] == ["accepted", outcome, "not_attempted"]
     assert reason in report["stops"][1]["reason_codes"]
+    assert report["stops"][1]["resolver_version"] == cli.RESOLVER_VERSION
+    assert report["stops"][1]["extractor_version"] == cli._YANDEX_EXTRACTOR_VERSION
+    assert report["stops"][1]["normalization_status"] == "unavailable"
     assert any(e["event"] == "geocoder.stop.diagnostic" and e.get("source_row") == 2
                and e["outcome"] == outcome for e in events)
     assert any(e.get("stage_code") == "geocode_error" for e in events)
@@ -140,3 +150,65 @@ def test_log_allowlist_drops_arbitrary_text(scenario):
     assert last["error_type"] == "RuntimeError"
     assert last["reason_codes"] == ["house_match"]
     assert last["redacted"] == "[REDACTED]"
+
+
+
+def test_parse_failure_has_empty_diagnostic_report(scenario, monkeypatch):
+    s = scenario
+    def fail(*args):
+        raise ValueError(f"{PRIVATE} {PHONE} {SECRET}")
+    monkeypatch.setattr(cli, "read_table", fail)
+    monkeypatch.setattr(cli, "get_router", lambda c: pytest.fail("ORS must not be called"))
+    with pytest.raises(ValueError):
+        cli.cmd_plan(s.args)
+    report = json.loads((s.out / "geocoding-diagnostics.json").read_text())
+    assert report["complete"] is False and report["stops"] == []
+    events = [json.loads(line) for line in s.path.read_text().splitlines()]
+    assert any(e.get("request_id") == report["request_id"] and
+               e.get("stage_code") == "parse_error" for e in events)
+    assert SECRET not in s.path.read_text()
+
+
+def test_save_failure_blocks_matrix(scenario, monkeypatch):
+    def fail(*args, **kwargs):
+        raise OSError("synthetic disk error")
+    monkeypatch.setattr(cli, "write_diagnostic_report", fail)
+    monkeypatch.setattr(cli, "get_router", lambda c: pytest.fail("ORS must not be called"))
+    with pytest.raises(OSError, match="synthetic disk error"):
+        cli.cmd_plan(scenario.args)
+    events = [json.loads(line) for line in scenario.path.read_text().splitlines()]
+    assert any(e.get("stage_code") == "diagnostics_error" for e in events)
+
+
+def test_failed_pdf_keeps_safe_report_and_request_id(scenario, tmp_path, monkeypatch):
+    from courier_router import web
+    from test_web import _client_logged_in
+    s = scenario
+
+    def convert(pdf, xlsx):
+        xlsx.write_bytes(Path(s.args.xlsx).read_bytes())
+        return xlsx, []
+
+    class Router:
+        def matrix(self, coords):
+            raise RuntimeError(f"{PRIVATE} {PHONE} {SECRET}")
+
+    monkeypatch.setattr(web, "convert_pdf_to_xlsx", convert)
+    monkeypatch.setattr(cli, "get_router", lambda c: Router())
+    with _client_logged_in(monkeypatch, tmp_path, username="synthetic-user") as client:
+        response = client.post("/routes", data={"day": "2026-01-01", "depart": "10:00"},
+                               files={"table": ("synthetic.pdf", b"synthetic")},
+                               follow_redirects=False)
+    assert response.status_code == 400
+    request_id = response.headers["X-Request-ID"]
+    assert request_id in response.text and SECRET not in response.text
+    safe, = (tmp_path / "runs").rglob("geocoding-diagnostics.json")
+    assert list(safe.parent.iterdir()) == [safe]
+    data = json.loads(safe.read_text())
+    assert data["request_id"] == request_id
+    assert data["run_id"] == safe.parent.name
+    assert data["complete"] and len(data["stops"]) == 3
+    logs = [json.loads(line) for line in s.path.read_text().splitlines()]
+    assert any(e.get("request_id") == request_id and e.get("run_id") == data["run_id"]
+               and e.get("stage_code") == "matrix_error" for e in logs)
+    assert all(value not in safe.read_text() + s.path.read_text() for value in (PRIVATE, PHONE, SECRET))

@@ -34,7 +34,7 @@ REASON_CODES = frozenset("""
     litera_mismatch coordinates_missing low_match_score prefix_locality_tokens_missing
     locality_tokens_missing administrative_tokens_missing candidate_selected candidate_not_house
     candidate_score_below_verified legacy_evidence_unavailable final_cache_hit alias_hit
-    provider_result cache_refresh raw_cache_hit raw_cache_miss raw_cache_stale raw_cache_retry_miss
+    provider_result provider_attempt cache_refresh raw_cache_hit raw_cache_miss raw_cache_stale raw_cache_retry_miss
     not_attempted not_found timeout unavailable blocked extraction technical_error
     strong_mismatch outside_expected_area override_allowed low_confidence coarse_precision
     parse_error geocode_error matrix_error solver_error solver_infeasible geometry_error
@@ -82,7 +82,9 @@ def safe_fields(fields):
     for key, value in fields.items():
         if key == "reason_codes":
             result[key] = reason_codes(value)
-        elif key in _NUMBERS and type(value) in (int, float) and math.isfinite(value):
+        elif key in _NUMBERS and (type(value) is int and abs(value) <= 10**12
+                                  or type(value) is float and key in {"score", "confidence", "elapsed_ms"}
+                                  and math.isfinite(value)):
             result[key] = value
         elif key in _BOOLEANS and isinstance(value, bool):
             result[key] = value
@@ -146,10 +148,15 @@ def correlation():
 
 def write_diagnostic_report(path, rows, *, complete):
     """Private, content-free JSON report; replace atomically, never expose input data."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     data = {"schema_version": 1, **correlation(), "complete": complete,
             "stops": [safe_fields(row) for row in rows]}
+    write_private_json(path, data)
+
+
+def write_private_json(path, data):
+    """Atomic 0600 output for run artifacts; data must never be logged."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     temp = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
@@ -172,13 +179,24 @@ def safe_url(url: str) -> str:
     return urlunsplit((parts.scheme, host, parts.path, "", ""))[:1000]
 
 
+def _release():
+    label = os.getenv("COURIER_RELEASE", "development")
+    if not re.fullmatch(r"[A-Za-z0-9_.+-]{1,128}", label):
+        return "[REDACTED]"
+    if any(secret and len(secret) >= 6 and secret in label
+           for key, secret in os.environ.items()
+           if re.search(r"password|passwd|secret|token|api[_-]?key|authorization|cookie", key, re.I)):
+        return "[REDACTED]"
+    return label
+
+
 class JsonFormatter(logging.Formatter):
     def format(self, record):
         entry = {
             "timestamp": datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "level": record.levelname,
             "logger": record.name,
-            "release": os.getenv("COURIER_RELEASE", "development"),
+            "release": _release(),
             "schema_version": 1,
             "event": record.getMessage() if _EVENT.fullmatch(record.getMessage()) else "unstructured.event",
             **getattr(record, "event_fields", {}),
@@ -209,7 +227,6 @@ def configure_logging(path=None, *, max_bytes=5 * 1024 * 1024, backup_count=5, c
             _logger.removeHandler(handler)
             handler.close()
     _logger.setLevel(logging.INFO)
-    _logger.propagate = False
     formatter = JsonFormatter()
     stream = logging.StreamHandler(console if console is not None else sys.stderr)
     stream.setFormatter(formatter)
@@ -224,7 +241,7 @@ def configure_logging(path=None, *, max_bytes=5 * 1024 * 1024, backup_count=5, c
         _logger.addHandler(handler)
     except OSError:
         log_event("logging.file_unavailable", level=logging.ERROR, exc_info=True)
-    log_event("logging.ready", log_file=str(path), max_bytes=max_bytes, backup_count=backup_count)
+    log_event("logging.ready", max_bytes=max_bytes, backup_count=backup_count)
 
 
 def log_event(event: str, *, level=logging.INFO, exc_info=False, **fields):
