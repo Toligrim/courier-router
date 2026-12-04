@@ -246,3 +246,26 @@ def test_unknown_delivery_fragment_is_not_a_street_name():
     assert parts.street.state == "missing"
     assert parts.unresolved
     assert "телефон" not in render_query(parts)
+
+
+@pytest.mark.parametrize("fragment", [
+    "ул Учебная Ленинградская обл",
+    "г Тестоград Ленинградская обл",
+    "мкр Северный Примерский р-н",
+    "Республика Учебная ул Примерная",
+    "СПб Ленинградская обл",
+    "Ленинградская обл Примерский р-н",
+])
+def test_mixed_admin_boundary_is_not_guessed(fragment):
+    address = f"{fragment}, д 12"
+    parts = parse_address(address)
+    _assert_invariants(parts, address, "")
+    assert parts.region.state == "missing"
+    assert parts.district_admin.state == "missing"
+    assert parts.settlement.state == "missing"
+    assert parts.street.state == "missing"
+    assert not parts.areas
+    assert parts.house.value == "12"
+    assert any(e.raw == fragment and e.rule == "unresolved_geography_boundary"
+               for e in parts.unresolved)
+    assert render_query(parts) == "д 12"
