@@ -1,9 +1,9 @@
 # Локальная установка и разработка
 
 Рабочая машина используется для Git, разработки и изолированных проверок.
-Production размещается на VPS. На Raspberry Pi 5 планируется отдельный DEV-сервис
+Production размещается на VPS. На Raspberry Pi 5 работает отдельный DEV-сервис
 с собственным релизом и данными; см. [ops/README.md](ops/README.md) и
-[проектную схему DEV](docs/DEV_DEPLOYMENT.md).
+[эксплуатацию DEV](docs/DEV_DEPLOYMENT.md).
 Требования Python и пакетов определяет `pyproject.toml`. Для PDF нужны Poppler
 и Tesseract с русским языком, для Яндекс Карт — Playwright Chromium.
 Docker нужен только для необязательного локального OSRM.

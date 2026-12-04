@@ -74,12 +74,12 @@ courier-web serve
 ## Серверное развёртывание
 
 Production размещается на VPS, где приложение слушает loopback за nginx.
-Отдельный DEV планируется на Raspberry Pi 5: loopback origin, Cloudflare Tunnel
+Отдельный DEV развёрнут на Raspberry Pi 5: loopback origin, Cloudflare Tunnel
 и Cloudflare Access. Для обоих окружений внешний доступ только по HTTPS;
 не открывайте порт FastAPI напрямую в интернет. Сохраняйте `WEB_HTTPS_ONLY=1`.
 
 Схема, systemd, релизы, данные, проверки и rollback: [ops/README.md](ops/README.md).
-План DEV: [docs/DEV_DEPLOYMENT.md](docs/DEV_DEPLOYMENT.md).
+Эксплуатация DEV: [docs/DEV_DEPLOYMENT.md](docs/DEV_DEPLOYMENT.md).
 Фактическое состояние сверяйте по [состоянию окружений](docs/DEPLOYMENT_STATE.md),
 Linear и на соответствующем хосте.
 

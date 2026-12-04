@@ -5,9 +5,8 @@
 Production: клиент → HTTPS → nginx на VPS → FastAPI/Uvicorn на loopback.
 Production работает под systemd. Рабочий checkout используется для Git и тестов.
 DEV: клиент → HTTPS → Cloudflare Access → выделенный Cloudflare Tunnel →
-FastAPI/Uvicorn на loopback Raspberry Pi 5. DEV планируется как отдельный сервис,
-не как запуск из рабочего checkout. Развёртывание пока не подтверждено.
-Подробный [план DEV](../docs/DEV_DEPLOYMENT.md).
+FastAPI/Uvicorn на loopback Raspberry Pi 5. DEV развёрнут как отдельный сервис,
+не из рабочего checkout. Подробности: [эксплуатация DEV](../docs/DEV_DEPLOYMENT.md).
 
 Точные параметры окружений и ограничения: [DEPLOYMENT_STATE.md](../docs/DEPLOYMENT_STATE.md).
 Не меняйте публичные listeners, TLS и общую сетевую конфигурацию без согласования.
@@ -19,7 +18,8 @@ FastAPI/Uvicorn на loopback Raspberry Pi 5. DEV планируется как 
 - Данные, SQLite, история маршрутов, справочник, логи и резервные копии
   не должны удаляться при обновлении релиза.
 - DEV использует отдельные service, порт, конфигурацию, данные и логи;
-  не копируйте реальные данные пользователей без разрешения.
+  не копируйте реальные данные пользователей без разрешения. Общий ORS key
+  согласован владельцем, остальные секреты раздельны; квота ORS общая.
 - Шаблоны `courier-router-web.service` и `courier-router-dictionary.service`
   в этом каталоге — примеры для адаптации, не копия работающей конфигурации.
   Замените REVIEWED_RELEASE и CONFIG_FILE на проверенные значения для
