@@ -1,0 +1,560 @@
+{
+  "schema_version": 1,
+  "baseline_source": "a61f2ece85021da2db320816a7b93daa57e796d0",
+  "provenance": "All cards are constructed stubs, not captured provider responses. Fictional addresses and artificial coordinates; public locality names and one public street spelling are used solely to exercise normalization.",
+  "cases": [
+    {
+      "id": "house-exact",
+      "address": "Ленинградская обл, г Тестоград, ул Учебная, д 12 к 2, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12к2",
+        "subtitle": "Тестоград, Ленинградская область",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "verified",
+        "outcome": "accepted",
+        "reason": "Подтверждены регион, город, улица, дом и корпус"
+      }
+    },
+    {
+      "id": "micro-full",
+      "address": "Ленинградская обл, Примерский р-н, г Тестоград, мкр Северный, ул Учебная, д 12 к 2, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12к2",
+        "subtitle": "мкр Северный, Тестоград, Примерский р-н, Ленинградская область",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "verified",
+        "outcome": "accepted",
+        "reason": "Полный микрорайон и остальные компоненты совпадают"
+      }
+    },
+    {
+      "id": "micro-omitted",
+      "address": "Ленинградская обл, Примерский р-н, г Тестоград, мкр Северный, ул Учебная, д 12 к 2, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12к2",
+        "subtitle": "Тестоград, Примерский р-н, Ленинградская область",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "review",
+        "outcome": "review",
+        "reason": "Отсутствие микрорайона при совпадении основных компонентов — сверка, не запрет"
+      },
+      "known_v1": {
+        "issue": "COD-101",
+        "status": "strong_mismatch",
+        "outcome": "blocked_mismatch",
+        "why": "V1 считает отсутствующее слово микрорайона явным конфликтом"
+      }
+    },
+    {
+      "id": "micro-conflict",
+      "address": "Ленинградская обл, Примерский р-н, г Тестоград, мкр Северный, ул Учебная, д 12 к 2, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12к2",
+        "subtitle": "мкр Южный, Тестоград, Примерский р-н, Ленинградская область",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "strong_mismatch",
+        "outcome": "blocked_mismatch",
+        "reason": "Явно другой микрорайон"
+      }
+    },
+    {
+      "id": "territory-full",
+      "address": "Ленинградская обл, г Тестоград, тер Северная, ул Учебная, д 12 к 2, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12к2",
+        "subtitle": "территория Северная, Тестоград, Ленинградская область",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "verified",
+        "outcome": "accepted",
+        "reason": "Территория и дом подтверждены"
+      }
+    },
+    {
+      "id": "territory-omitted",
+      "address": "Ленинградская обл, г Тестоград, тер Северная, ул Учебная, д 12 к 2, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12к2",
+        "subtitle": "Тестоград, Ленинградская область",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "review",
+        "outcome": "review",
+        "reason": "Отсутствует территория, основные компоненты совпадают"
+      }
+    },
+    {
+      "id": "territory-conflict",
+      "address": "Ленинградская обл, г Тестоград, тер Северная, ул Учебная, д 12 к 2, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12к2",
+        "subtitle": "территория Южная, Тестоград, Ленинградская область",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "strong_mismatch",
+        "outcome": "blocked_mismatch",
+        "reason": "Явное противоречие территории"
+      },
+      "known_v1": {
+        "issue": "COD-101",
+        "status": "review",
+        "outcome": "review",
+        "why": "V1 трактует любое отсутствие слова территории как неполноту"
+      }
+    },
+    {
+      "id": "snt-full",
+      "address": "Ленинградская обл, г Тестоград, СНТ Северное, ул Учебная, д 12 к 2",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12к2",
+        "subtitle": "СНТ Северное, Тестоград, Ленинградская область",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "verified",
+        "outcome": "accepted",
+        "reason": "СНТ явно совпадает"
+      }
+    },
+    {
+      "id": "snt-conflict",
+      "address": "Ленинградская обл, г Тестоград, СНТ Северное, ул Учебная, д 12 к 2",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12к2",
+        "subtitle": "СНТ Южное, Тестоград, Ленинградская область",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "strong_mismatch",
+        "outcome": "blocked_mismatch",
+        "reason": "Одноимённая улица в другом СНТ"
+      }
+    },
+    {
+      "id": "city-after-street",
+      "address": "ул Учебная, д 12 к 2, г Тестоград, Ленинградская обл",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12к2",
+        "subtitle": "Тестоград, Ленинградская область",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "verified",
+        "outcome": "accepted",
+        "reason": "Явный город после улицы совпадает"
+      }
+    },
+    {
+      "id": "city-after-conflict",
+      "address": "ул Учебная, д 12 к 2, г Тестоград, Ленинградская обл",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12к2",
+        "subtitle": "Другоград, Ленинградская область",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "strong_mismatch",
+        "outcome": "blocked_mismatch",
+        "reason": "Город после улицы не должен игнорироваться"
+      }
+    },
+    {
+      "id": "numbered-settlement-conflict",
+      "address": "Ленинградская обл, посёлок 7-й Учебный, ул Учебная, д 12",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12",
+        "subtitle": "посёлок 8-й Учебный, Ленинградская область",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "strong_mismatch",
+        "outcome": "blocked_mismatch",
+        "reason": "Номер посёлка является частью его имени"
+      },
+      "known_v1": {
+        "issue": "COD-99/COD-101",
+        "status": "verified",
+        "outcome": "accepted",
+        "why": "V1 пропускает компонент с цифрой в начале названия посёлка"
+      }
+    },
+    {
+      "id": "wrong-region",
+      "address": "Ленинградская обл, г Тестоград, ул Учебная, д 12 к 2, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12к2",
+        "subtitle": "Тестоград, Московская область",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "strong_mismatch",
+        "outcome": "blocked_mismatch",
+        "reason": "Явно другой регион"
+      },
+      "known_v1": {
+        "issue": "COD-101",
+        "status": "review",
+        "outcome": "review",
+        "why": "V1 трактует отсутствующее слово области как неполноту"
+      }
+    },
+    {
+      "id": "wrong-city-same-street",
+      "address": "Ленинградская обл, г Тестоград, ул Учебная, д 12 к 2, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12к2",
+        "subtitle": "Другоград, Ленинградская область",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "strong_mismatch",
+        "outcome": "blocked_mismatch",
+        "reason": "Одноимённая улица и дом другого города"
+      }
+    },
+    {
+      "id": "wrong-street",
+      "address": "Ленинградская обл, г Тестоград, ул Учебная, д 12 к 2, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Другая улица, 12к2",
+        "subtitle": "Тестоград, Ленинградская область",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "strong_mismatch",
+        "outcome": "blocked_mismatch",
+        "reason": "Другая улица при совпадении номера дома"
+      }
+    },
+    {
+      "id": "wrong-house",
+      "address": "Ленинградская обл, г Тестоград, ул Учебная, д 12 к 2, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 14к2",
+        "subtitle": "Тестоград, Ленинградская область",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "strong_mismatch",
+        "outcome": "blocked_mismatch",
+        "reason": "Другой номер дома"
+      }
+    },
+    {
+      "id": "block-omitted",
+      "address": "Ленинградская обл, г Тестоград, ул Учебная, д 12 к 2, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12",
+        "subtitle": "Тестоград, Ленинградская область",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "review",
+        "outcome": "review",
+        "reason": "Корпус не подтверждён"
+      }
+    },
+    {
+      "id": "block-conflict",
+      "address": "Ленинградская обл, г Тестоград, ул Учебная, д 12 к 2, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12к3",
+        "subtitle": "Тестоград, Ленинградская область",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "strong_mismatch",
+        "outcome": "blocked_mismatch",
+        "reason": "Явно другой корпус"
+      }
+    },
+    {
+      "id": "structure-exact",
+      "address": "Санкт-Петербург, ул Учебная, д 12 стр 1, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12 стр 1",
+        "subtitle": "Санкт-Петербург",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "verified",
+        "outcome": "accepted",
+        "reason": "Строение совпадает"
+      }
+    },
+    {
+      "id": "structure-omitted",
+      "address": "Санкт-Петербург, ул Учебная, д 12 стр 1, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12",
+        "subtitle": "Санкт-Петербург",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "review",
+        "outcome": "review",
+        "reason": "Строение отсутствует в карточке"
+      }
+    },
+    {
+      "id": "structure-conflict",
+      "address": "Санкт-Петербург, ул Учебная, д 12 стр 1, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12 стр 2",
+        "subtitle": "Санкт-Петербург",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "strong_mismatch",
+        "outcome": "blocked_mismatch",
+        "reason": "Явно другое строение"
+      }
+    },
+    {
+      "id": "litera-omitted",
+      "address": "Санкт-Петербург, ул Учебная, д 12 литера А, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12",
+        "subtitle": "Санкт-Петербург",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "review",
+        "outcome": "review",
+        "reason": "Литера не подтверждена"
+      }
+    },
+    {
+      "id": "litera-conflict",
+      "address": "Санкт-Петербург, ул Учебная, д 12 литера А, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12 литера Б",
+        "subtitle": "Санкт-Петербург",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "strong_mismatch",
+        "outcome": "blocked_mismatch",
+        "reason": "Явно другая литера"
+      }
+    },
+    {
+      "id": "fraction-exact",
+      "address": "Санкт-Петербург, ул Учебная, д 12/3, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12/3",
+        "subtitle": "Санкт-Петербург",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "verified",
+        "outcome": "accepted",
+        "reason": "Дробь дома совпадает"
+      }
+    },
+    {
+      "id": "fraction-conflict",
+      "address": "Санкт-Петербург, ул Учебная, д 12/3, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12/4",
+        "subtitle": "Санкт-Петербург",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "strong_mismatch",
+        "outcome": "blocked_mismatch",
+        "reason": "Другая дробь дома"
+      }
+    },
+    {
+      "id": "range-exact",
+      "address": "Санкт-Петербург, ул Учебная, д 12-14, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12–14",
+        "subtitle": "Санкт-Петербург",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "verified",
+        "outcome": "accepted",
+        "reason": "Составной номер сохранён"
+      }
+    },
+    {
+      "id": "range-partial",
+      "address": "Санкт-Петербург, ул Учебная, д 12-14, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12",
+        "subtitle": "Санкт-Петербург",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "strong_mismatch",
+        "outcome": "blocked_mismatch",
+        "reason": "Один конец диапазона не равен составному номеру"
+      }
+    },
+    {
+      "id": "misplaced-flat-marker",
+      "address": "Санкт-Петербург, ул Учебная, кв. д 12 к 2 кв 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12к2",
+        "subtitle": "Санкт-Петербург",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "verified",
+        "outcome": "accepted",
+        "reason": "Лишний маркер квартиры не удаляет дом и корпус"
+      },
+      "query_contains": "д 12 к 2"
+    },
+    {
+      "id": "known-typo",
+      "address": "СПб, Коменданский пр-кт, д 999",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Комендантский проспект, 999",
+        "subtitle": "Санкт-Петербург",
+        "is_house": true,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "verified",
+        "outcome": "accepted",
+        "reason": "Известная опечатка нормализуется, исходный ввод сохраняется"
+      },
+      "query_contains": "Комендантский"
+    },
+    {
+      "id": "coarse-street",
+      "address": "Санкт-Петербург, ул Учебная, д 12, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица",
+        "subtitle": "Санкт-Петербург",
+        "is_house": false,
+        "lat": 60,
+        "lon": 30
+      },
+      "expected": {
+        "status": "review",
+        "outcome": "review",
+        "reason": "Карточка улицы не подтверждает дом"
+      }
+    },
+    {
+      "id": "out-of-area",
+      "address": "Санкт-Петербург, ул Учебная, д 12, кв. 8",
+      "district": "Тестовый район",
+      "card": {
+        "title": "Учебная улица, 12",
+        "subtitle": "Санкт-Петербург",
+        "is_house": true,
+        "lat": 55,
+        "lon": 37
+      },
+      "expected": {
+        "status": "verified",
+        "outcome": "blocked_outside",
+        "reason": "Текстовое совпадение не разрешает координаты вне региона"
+      }
+    }
+  ]
+}
