@@ -43,7 +43,8 @@ def make_stop():
     )
 
 
-def test_strong_mismatch_blocks_without_override(monkeypatch):
+@pytest.mark.parametrize("override", [False, True])
+def test_strong_mismatch_blocks_with_or_without_override(monkeypatch, override):
     geo = GeoPoint(
         59.9, 29.1, "dadata_clean",
         "Ленинградская обл, г Сосновый Бор, СНТ Приморский, д 53 к 1",
@@ -56,7 +57,7 @@ def test_strong_mismatch_blocks_without_override(monkeypatch):
     c = SimpleNamespace(geocoder="dadata", llm_provider="none")
 
     with pytest.raises(RuntimeError, match="сильно расходится"):
-        geocode_stops(c, [make_stop()], store, allow_low_confidence=False)
+        geocode_stops(c, [make_stop()], store, allow_low_confidence=override)
 
     assert store.saved is None
 

@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 import courier_router.cli as cli
 
 
@@ -88,7 +90,7 @@ def test_outside_expected_area_still_blocks(monkeypatch):
         raise AssertionError("outside-area geocode must remain blocking")
 
 
-def test_outside_expected_area_can_be_explicitly_allowed(monkeypatch):
+def test_outside_expected_area_cannot_be_explicitly_allowed(monkeypatch):
     geo = SimpleNamespace(
         lat=55.75,
         lon=37.62,
@@ -99,7 +101,5 @@ def test_outside_expected_area_can_be_explicitly_allowed(monkeypatch):
     monkeypatch.setattr(cli, "get_geocoder", lambda c: StubGeocoder(geo))
     s = stop()
 
-    report = cli.geocode_stops(config(), [s], StubStore(), allow_low_confidence=True)
-
-    assert report[0]["requires_review"] is True
-    assert report[0]["outside_expected_area"] is True
+    with pytest.raises(RuntimeError, match="вне СПб/Ленобласти"):
+        cli.geocode_stops(config(), [s], StubStore(), allow_low_confidence=True)
