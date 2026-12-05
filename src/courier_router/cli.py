@@ -1,6 +1,8 @@
 from __future__ import annotations
 import argparse, json, os, platform, sys
 from pathlib import Path
+import shutil
+import tempfile
 import httpx
 from .config import Config
 from .domain import GeoPoint, Operation, Payment, Stop, TimeWindow
@@ -18,6 +20,8 @@ from .diagnostics import (configure_logging, log_event, log_context, stage, corr
                           error_reason, reason_codes, safe_fields, write_diagnostic_report, write_private_json)
 from .errors import GeocodingError, TableError
 from .route_policy import RoutePolicy, legacy_decision, manual_decision
+from .route_edit import (route_lock, route_version, check_version, stops_by_row,
+                         done_state, publish_artifacts, write_json)
 
 
 def minutes(s: str) -> int:
@@ -611,6 +615,9 @@ def _cmd_plan(args):
                 log_event("table.parsed", stop_count=len(stops))
             with stage("geocode", provider=c.geocoder):
                 store = Storage(c.db_path)
+                owner = getattr(args, "alias_owner", None)
+                if owner is not None:
+                    store.alias_owner = owner
                 g = get_geocoder(c)
                 report = geocode_stops(c, stops, store, allow_low_confidence=args.allow_low_confidence,
                                        geocoder=g, diagnostic_rows=diagnostic_rows)
@@ -717,36 +724,51 @@ def _stop_from_json(d: dict, default_service_min: int) -> Stop:
 
 def recompute_route(c: Config, folder: Path, order_rows: list[int],
                     deleted_rows: set[int], coord_overrides: dict[int, tuple[float, float]],
-                    store: Storage | None = None) -> dict:
-    """Пересобрать маршрут в заданном вручную порядке: без OR-Tools, только пересчёт
-    плеч/геометрии/ETA. Исправленные координаты закрепляются за адресом (alias)."""
+                    store: Storage | None = None, *, pin_scope: str = "route",
+                    expected_version: int | None = None) -> dict:
+    """Recalculate a route under its lock; default coordinates are run-local."""
+    with route_lock(folder):
+        return _recompute_locked(c, folder, order_rows, deleted_rows, coord_overrides,
+                                 store, pin_scope, expected_version)
+
+
+def _recompute_locked(c, folder, order_rows, deleted_rows, coord_overrides,
+                      store, pin_scope, expected_version):
     meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
     route = json.loads((folder / "route.json").read_text(encoding="utf-8"))
-    by_row = {v["stop"]["source_row"]: v["stop"] for v in route.get("visits", [])}
+    check_version(route, expected_version)
+    by_row = stops_by_row(route)
+    all_rows = set(by_row)
+    kept = set(order_rows)
+    if (not order_rows or any(type(row) is not int for row in
+            [*order_rows, *deleted_rows, *coord_overrides])
+            or len(kept) != len(order_rows) or kept & deleted_rows
+            or kept | deleted_rows != all_rows or not set(coord_overrides) <= kept):
+        raise ValueError("Invalid stop order, deletion or coordinate identity")
+    if pin_scope not in ("route", "personal", "global"):
+        raise ValueError("Invalid pin scope")
+    if pin_scope != "route" and (not coord_overrides or store is None):
+        raise ValueError("Pinning requires coordinates and storage")
+    if pin_scope == "personal" and not store.alias_owner:
+        raise ValueError("Personal pin requires authenticated owner")
 
-    kept = [r for r in order_rows if r in by_row and r not in deleted_rows]
-    if not kept:
-        raise RuntimeError("В маршруте не осталось ни одной точки")
-
-    ordered = [_stop_from_json(by_row[r], c.default_service_min) for r in kept]
-    # Validate all kept points before the first alias write. Transactional
-    # edits and persistent confirmation provenance remain COD-105/108.
-    for s in ordered:
-        if s.source_row in coord_overrides:
-            _require_manual(c, *coord_overrides[s.source_row])
+    ordered = [_stop_from_json(by_row[r], c.default_service_min) for r in order_rows]
+    pins = {}
+    for stop in ordered:
+        if stop.source_row in coord_overrides:
+            lat, lon = coord_overrides[stop.source_row]
+            _require_manual(c, lat, lon)
+            if pin_scope != "route":
+                key = store.key(stop.address_raw, stop.district)
+                if key in pins and pins[key][1:] != (lat, lon):
+                    raise ValueError("Conflicting coordinates for the same pin")
+                pins[key] = (stop, lat, lon)
+            stop.geo.lat, stop.geo.lon = lat, lon
+            stop.geo.provider, stop.geo.precision, stop.geo.confidence = "manual", "verified", 1.0
+            _clear_coord_flag(stop)
         else:
-            _require_route_geo(c, s.geo, explicit_manual=s.geo.provider in ("alias", "manual"),
-                               requires_review=s.coord_status != "ok", row=s.source_row)
-    for s in ordered:
-        if s.source_row in coord_overrides:
-            lat, lon = coord_overrides[s.source_row]
-            s.geo.lat, s.geo.lon = lat, lon
-            s.geo.provider, s.geo.precision, s.geo.confidence = "manual", "verified", 1.0
-            _clear_coord_flag(s)
-            if store is not None:
-                store.put_alias(s.address_raw, s.district, lat, lon,
-                                normalized_address=s.geo.normalized_address,
-                                note="Исправлено вручную на карте")
+            _require_route_geo(c, stop.geo, explicit_manual=stop.geo.provider in ("alias", "manual"),
+                               requires_review=stop.coord_status != "ok", row=stop.source_row)
 
     end_mode = meta.get("end", "depot")
     depart_min = minutes(meta.get("depart", "10:00"))
@@ -763,42 +785,95 @@ def recompute_route(c: Config, folder: Path, order_rows: list[int],
     return_leg = (durations[n][n + 1], distances[n][n + 1]) if end_mode == "depot" else None
     sol = sequence_route(ordered, leg_dur, leg_dist, depart_min, end_mode, return_leg)
     geometry, geometry_warning = route_geometry(router, pts)
-
-    if not (folder / "route.original.json").exists():
-        for name in ("route.json", "itinerary.txt", "route.png"):
-            src = folder / name
-            if src.exists():
-                stem, suffix = src.stem, src.suffix
-                (folder / f"{stem}.original{suffix}").write_bytes(src.read_bytes())
+    if not sol.feasible:
+        raise RuntimeError("Manual route is infeasible")
 
     text = itinerary_text(meta.get("date", ""), ordered, sol, d.normalized_address, depart_min, end_mode)
     text = _append_route_warning(text, geometry_warning)
-    (folder / "itinerary.txt").write_text(text, encoding="utf-8")
     rj = route_json(ordered, sol, geometry)
     if geometry_warning:
         rj["warnings"].append(geometry_warning)
     rj["manually_edited"] = True
-    for visit in rj.get("visits", []):
-        src_row = visit["stop"].get("source_row")
-        if by_row.get(src_row, {}).get("done"):
-            visit["stop"]["done"] = True
-    (folder / "route.json").write_text(json.dumps(rj, ensure_ascii=False, indent=2), encoding="utf-8")
-    markers = [(s.geo.lat, s.geo.lon, s.operation.value) for s in ordered]
-    render_map(folder / "route.png", (d.lat, d.lon), markers, geometry, c.tile_url, c.tile_user_agent)
+    rj["edit_version"] = route_version(route) + 1
+    state = done_state(route, by_row)
+    rj["edit_done"] = state
+    for visit in rj["visits"]:
+        stop = visit["stop"]
+        if state.get(str(stop["source_row"])):
+            stop["done"] = True
+
+    # Render and serialize every artifact before touching either live files or DB.
+    with tempfile.TemporaryDirectory(prefix=".edit-stage-", dir=folder) as directory:
+        work = Path(directory)
+        staged = {}
+        if not (folder / "route.original.json").exists():
+            for name in ("route.json", "itinerary.txt", "route.png"):
+                src = folder / name
+                if src.exists():
+                    backup_name = f"{src.stem}.original{src.suffix}"
+                    shutil.copy2(src, work / backup_name)
+                    staged[backup_name] = work / backup_name
+        (work / "itinerary.txt").write_text(text, encoding="utf-8")
+        markers = [(s.geo.lat, s.geo.lon, s.operation.value) for s in ordered]
+        render_map(work / "route.png", (d.lat, d.lon), markers, geometry, c.tile_url, c.tile_user_agent)
+        write_json(work / "route.json", rj)
+        staged.update({name: work / name for name in ("itinerary.txt", "route.png", "route.json")})
+        if any(not path.is_file() for path in staged.values()):
+            raise RuntimeError("Incomplete staged route")
+        if pins:
+            if store.con.in_transaction:
+                raise RuntimeError("Unexpected pending alias transaction")
+            try:
+                store.con.execute("BEGIN IMMEDIATE")
+                for stop, lat, lon in pins.values():
+                    store.stage_alias(stop.address_raw, stop.district, lat, lon,
+                                      normalized_address=stop.geo.normalized_address,
+                                      note="Исправлено вручную на карте", scope=pin_scope)
+                with publish_artifacts(folder, staged):
+                    store.con.commit()
+            except BaseException:
+                store.con.rollback()
+                raise
+        else:
+            with publish_artifacts(folder, staged):
+                pass
     return rj
 
 
-def restore_route(folder: Path) -> bool:
-    """Откатить ручные правки: *.original.* → рабочие файлы."""
-    if not (folder / "route.original.json").exists():
-        return False
-    for name in ("route.json", "itinerary.txt", "route.png"):
-        target = folder / name
-        backup = folder / f"{target.stem}.original{target.suffix}"
-        if backup.exists():
-            target.write_bytes(backup.read_bytes())
-            backup.unlink()
-    return True
+def restore_route(folder: Path, *, expected_version: int | None = None) -> bool:
+    """Restore the initial structure, preserving completion and explicit pins."""
+    with route_lock(folder):
+        current = json.loads((folder / "route.json").read_text(encoding="utf-8"))
+        check_version(current, expected_version)
+        original = folder / "route.original.json"
+        if not original.exists():
+            return False
+        state = done_state(current, stops_by_row(current))
+        route = json.loads(original.read_text(encoding="utf-8"))
+        for row, stop in stops_by_row(route).items():
+            if str(row) in state:
+                stop["done"] = state[str(row)]
+        route.pop("manually_edited", None)
+        route["edit_version"] = route_version(current) + 1
+        route["edit_done"] = state
+        with tempfile.TemporaryDirectory(prefix=".edit-stage-", dir=folder) as directory:
+            work = Path(directory)
+            staged = {}
+            for name in ("itinerary.txt", "route.png"):
+                target = folder / name
+                backup = folder / f"{target.stem}.original{target.suffix}"
+                if backup.exists():
+                    shutil.copy2(backup, work / name)
+                    staged[name] = work / name
+                    staged[backup.name] = None
+                else:
+                    staged[name] = None
+            write_json(work / "route.json", route)
+            staged["route.json"] = work / "route.json"
+            staged[original.name] = None
+            with publish_artifacts(folder, staged):
+                pass
+        return True
 
 
 def cmd_dictionary(args):
