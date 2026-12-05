@@ -24,7 +24,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from .cli import cmd_plan, recompute_route, restore_route
 from .config import Config
 from .route_policy import RoutePolicy
-from .route_edit import StaleRoute, route_lock, route_version, mark_done
+from .route_edit import RouteRecoveryRequired, StaleRoute, route_lock, route_version, mark_done
 from .geocode import strip_apartment
 from .parsing import normalize_phone, phone_dial_digits
 from .pdf_converter import convert_pdf_to_xlsx
@@ -1857,6 +1857,7 @@ EDIT_JS = """<script>
       const pair = parseLatLon(card.querySelector('[data-coord-input]').value);
       if (!pair) { if (hint) hint.textContent = 'Формат: 59.775504, 30.077392'; return; }
       const scope = card.querySelector('[data-pin-scope]').value;
+      if (scope === 'global' && !confirm('Закрепить эту координату для всех пользователей?')) return;
       applyEdit({order: currentOrder(), deleted: [], coords: {[card.dataset.row]: pair}, pin_scope: scope});
     } else if (btn.dataset.edit === 'remove') {
       if (cards().length <= 1) { alert('Это последняя точка — убрать нельзя.'); return; }
@@ -2115,6 +2116,8 @@ def _list_runs(user: str) -> list[dict]:
                 "review_count": review_count,
                 "mtime": folder.stat().st_mtime,
             })
+        except RouteRecoveryRequired:
+            log_event("route.recovery.required", level=40)
         except (OSError, ValueError, TypeError):
             return
 
@@ -2406,7 +2409,7 @@ def _route_page(user: str, run_id: str, meta: dict, route: dict) -> str:
     )
     manually_edited = bool(route.get("manually_edited"))
     reset_menu = (
-        f'<form method="post" action="/routes/{run_id}/reset" onsubmit="return confirm(\'Вернуть маршрут к автоматическому расчёту?\')">'
+        f'<form method="post" action="/routes/{run_id}/reset" onsubmit="return confirm(\'Вернуть исходный маршрут? Отметки выполнения и явно сохранённые закрепления останутся.\')">'
         f'<input type="hidden" name="version" value="{version}">'
         '<button class="menu-item" type="submit">↩ Сбросить ручные правки</button></form>'
         if manually_edited else ""
@@ -2646,6 +2649,9 @@ def create_app(session_secret: str | None = None) -> FastAPI:
             return HTMLResponse("Маршрут не найден", status_code=404)
         try:
             meta, route = await run_in_threadpool(_read_route_snapshot, folder)
+        except RouteRecoveryRequired:
+            log_event("route.recovery.required", level=40, run_id=run_id)
+            return HTMLResponse("Маршрут требует восстановления. Обратитесь к администратору.", status_code=503)
         except (OSError, ValueError, TypeError):
             return HTMLResponse("Маршрут не найден", status_code=404)
         return HTMLResponse(_route_page(user, run_id, meta, route))
@@ -2658,7 +2664,11 @@ def create_app(session_secret: str | None = None) -> FastAPI:
         if run_id.isalnum():
             folder = _find_run_folder(user, run_id)   # уже проверяет владельца по meta.uploaded_by
             if folder is not None:
-                await run_in_threadpool(_delete_owned_route, folder, user)
+                try:
+                    await run_in_threadpool(_delete_owned_route, folder, user)
+                except RouteRecoveryRequired:
+                    log_event("route.recovery.required", level=40, run_id=run_id)
+                    return HTMLResponse("Маршрут требует восстановления.", status_code=503)
         return RedirectResponse("/", status_code=303)
 
     @app.post("/routes/{run_id}/edit")
@@ -2687,6 +2697,9 @@ def create_app(session_secret: str | None = None) -> FastAPI:
             )
         except StaleRoute:
             return HTMLResponse("Маршрут изменился. Обновите страницу.", status_code=409)
+        except RouteRecoveryRequired:
+            log_event("route.recovery.required", level=40, run_id=run_id)
+            return HTMLResponse("Маршрут требует восстановления.", status_code=503)
         except Exception as exc:
             log_event("route.edit.failed", level=40, exc_info=True, run_id=run_id)
             return HTMLResponse(html.escape(f"{user_error(exc)} Номер ошибки: {request.state.request_id}"), status_code=400)
@@ -2714,6 +2727,9 @@ def create_app(session_secret: str | None = None) -> FastAPI:
             return HTMLResponse("Некорректный запрос", status_code=400)
         try:
             found = await run_in_threadpool(mark_done, folder, row, done)
+        except RouteRecoveryRequired:
+            log_event("route.recovery.required", level=40, run_id=run_id)
+            return HTMLResponse("Маршрут требует восстановления.", status_code=503)
         except FileNotFoundError:
             return HTMLResponse("Маршрут не найден", status_code=404)
         except Exception as exc:
@@ -2742,6 +2758,9 @@ def create_app(session_secret: str | None = None) -> FastAPI:
             await run_in_threadpool(restore_route, folder, expected_version=version)
         except StaleRoute:
             return HTMLResponse("Маршрут изменился. Обновите страницу.", status_code=409)
+        except RouteRecoveryRequired:
+            log_event("route.recovery.required", level=40, run_id=run_id)
+            return HTMLResponse("Маршрут требует восстановления.", status_code=503)
         except Exception as exc:
             log_event("route.reset.failed", level=40, exc_info=True, run_id=run_id)
             return HTMLResponse(html.escape(user_error(exc)), status_code=400)
@@ -2759,6 +2778,9 @@ def create_app(session_secret: str | None = None) -> FastAPI:
             return HTMLResponse("Маршрут не найден", status_code=404)
         try:
             text = html.escape(await run_in_threadpool(_read_itinerary, folder))
+        except RouteRecoveryRequired:
+            log_event("route.recovery.required", level=40, run_id=run_id)
+            return HTMLResponse("Маршрут требует восстановления.", status_code=503)
         except OSError:
             return HTMLResponse("Маршрут не найден", status_code=404)
         return HTMLResponse(_shell("Маршрут текстом", f'<div class="card"><pre style="white-space:pre-wrap;font:inherit">{text}</pre></div>', user))
