@@ -729,8 +729,31 @@ compound house, direct card, неполный subtitle, fallback с исходн
 контекстом, приватность, лимиты, timeout/blocked, безопасные ссылки,
 fresh-page extraction, late result; 9-case JUnit selection/latency
 matrix. Existing COD-95 contract и V1 strict XFAIL сохраняются.
-Результаты до actual exact-SHA offline run не считать PASS.
-Перед активацией обязательны реальные synthetic/public-address smoke
-с разрешённой квотой и проверкой current DOM, identities, fallback,
-лимитов и latency (COD-115), надёжность browser lifecycle COD-110,
-route policy COD-103, versioned cache COD-109.
+Фактический offline-прогон exact SHA
+`16c4b4bcf6e882aebb3785fbfaa12f67e17c771c` на base
+`27a94d9f718a2922f9b5497d381c3202d8039066`:
+75 PASS COD-102, 260 PASS regressions, COD-95 legacy contract
+27 PASS/4 XFAIL; full permitted 794 PASS/7 XFAIL/17 deselected,
+0 неожиданных FAIL/XPASS. git diff --check, pip check, compileall PASS
+по отчёту; все exit codes 0. ARM64 CPython 3.13.14, Bubblewrap
+--unshare-net. Независимо сверены 36 SHA-256 manifest entries,
+отдельный отчёт, все 8 файлов GitHub, 39 dependency pins, 138 reason
+codes и четыре JUnit. Все девять selection cases в focused/full
+JUnit соответствуют контракту; fake elapsed 0–5 ms не является
+реальной latency провайдера. 17 deselected по отчёту (COD-113).
+Повторный независимый запуск Python-тестов не выполнялся.
+
+**Activation blocker (review 05.12.2026):** существующий opt-in
+backend определяет SearchBatch.complete по числу DOM nodes после
+появления первого видимого результата. Это ещё не доказательство
+завершённой загрузки или отсутствия дополнительных кандидатов.
+Нельзя активировать V2 до реализации bounded readiness/completeness
+(COD-110), включая delayed second candidate, virtualized/paginated
+list, direct/empty response, единый объект для title/subtitle/coords,
+identity и hard deadline/cleanup. Неустановленная полнота должна
+давать complete=False/review либо technical_error без selected
+и negative cache. Реальная совместимость и latency остаются
+обязательными live gates COD-115 на согласованных данных и квотах.
+Route policy COD-103 и versioned cache COD-109 остаются отдельными.
+Offline acceptance относится к алгоритму и fake-browser контракту,
+не разрешает включение текущего backend.
