@@ -1,13 +1,15 @@
 """COD-103 offline route admission and regression guards; synthetic inputs only."""
 from dataclasses import replace
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from courier_router import cli
 from courier_router.address_components import parse_address
-from courier_router.address_validation import ProviderCard
-from courier_router.candidate_search import SearchBatch, Snippet, select_candidate
+from courier_router.address_validation import ProviderCard, compare_address, parse_candidate
+from courier_router.candidate_search import Candidate, SearchBatch, SelectionResult, Snippet, select_candidate
 from courier_router.domain import GeoPoint
 from courier_router.errors import GeocodingError
 from courier_router.route_policy import (
@@ -217,3 +219,40 @@ def test_legacy_review_cache_remains_review(tmp_path, override):
             cli._require_route_geo(cfg, stop.geo, requires_review=True, row=2)
     finally:
         db.con.close()
+
+
+def test_malformed_current_cache_metadata_is_not_verified():
+    geo = GeoPoint(60, 30, "dadata_suggest", ADDRESS, "house", 0.99,
+                   raw={"_resolver": {"version": cli.RESOLVER_VERSION}})
+    assert legacy_decision(POLICY, geo).status == "review"
+
+
+CORPUS = json.loads((Path(__file__).parent / "fixtures/cod95_yandex.json").read_text(encoding="utf-8"))["cases"]
+
+
+@pytest.mark.parametrize("case", CORPUS, ids=[c["id"] for c in CORPUS])
+def test_v2_route_permission_matrix(case, record_property):
+    # Isolate coordinate admission from the browser and search-coverage contract.
+    # This is an already-opened synthetic card, not live provider proof.
+    request = parse_address(case["address"], case["district"])
+    value = ProviderCard(**case["card"], provider_ref="https://example.invalid/synthetic-card")
+    verdict = compare_address(request, parse_candidate(value))
+    candidate = Candidate(value, verdict, "primary", None)
+    selected = candidate if verdict.status == "verified" else None
+    selection = SelectionResult(verdict.status, verdict.reason_codes, (candidate,), selected)
+    ctx = DecisionContext(2, request, selection)
+    decision = decide_route(ctx)
+    expected = case["expected"]["outcome"]
+    actual = ("accepted" if decision.allowed else "review" if decision.status == "review" else
+              "blocked_outside" if "outside_expected_area" in decision.reason_codes else "blocked_mismatch")
+    assert actual == expected
+    assert decision.allowed == (expected == "accepted")
+    if expected in ("blocked_mismatch", "blocked_outside"):
+        for action in ("confirm_details", "select_candidate"):
+            assert not decide_route(ctx, Confirmation(action, ctx, 0)).allowed
+    record_property("case_id", case["id"])
+    record_property("expected_route_outcome", expected)
+    record_property("route_outcome", actual)
+    record_property("text_status", verdict.status)
+    record_property("decision_mode", decision.mode or "none")
+    record_property("policy_reason_codes", ",".join(decision.reason_codes))

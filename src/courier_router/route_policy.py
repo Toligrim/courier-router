@@ -102,6 +102,7 @@ def legacy_decision(policy: RoutePolicy, geo, *, explicit_manual=False,
     if not _number(confidence) or not 0 <= confidence <= 1:
         return RouteDecision("rejected", ("policy_invalid_confidence",))
     if (requires_review or status not in (None, "verified", "resolved")
+            or isinstance(raw, dict) and "_resolver" in raw and status is None
             or confidence < 0.90
             or getattr(geo, "precision", None) not in HOUSE_PRECISIONS
             or isinstance(codes, (list, tuple)) and any(
