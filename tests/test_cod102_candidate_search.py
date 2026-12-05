@@ -483,3 +483,54 @@ def test_late_provider_result_never_selected(monkeypatch):
     assert result.status == "technical_error" and "timeout" in result.reason_codes
     assert result.search_count == 1 and not result.candidates
     assert result.elapsed_ms == 61000
+
+
+def test_unsupported_schema_never_sends_query():
+    parts = replace(parse_address(ADDRESS), schema_version=99)
+    backend = FakeBackend([])
+    assert select_candidate(parts, backend).status == "review"
+    assert not backend.queries
+
+
+@pytest.mark.parametrize("case_id", [
+    "direct", "wrong-first", "equal", "missing-subtitle", "empty",
+    "fallback", "truncated", "blocked", "timeout",
+])
+def test_selection_metrics_matrix(case_id, record_property):
+    good = house("good")
+    wrong = house("wrong", title="Другая улица, 12")
+    address = ADDRESS
+    if case_id == "direct":
+        backend, expected = FakeBackend([SearchBatch(direct=good)]), ("verified", 1, 0)
+    elif case_id == "wrong-first":
+        backend = FakeBackend([SearchBatch((snippet(wrong), snippet(good)))], [wrong, good])
+        expected = ("verified", 1, 2)
+    elif case_id == "equal":
+        other = house("other")
+        backend = FakeBackend([SearchBatch((snippet(good), snippet(other)))], [good, other])
+        expected = ("review", 1, 2)
+    elif case_id == "missing-subtitle":
+        backend, expected = FakeBackend([SearchBatch(direct=house(subtitle=""))]), ("review", 1, 0)
+    elif case_id == "empty":
+        backend, expected = FakeBackend([SearchBatch()]), ("not_found", 1, 0)
+    elif case_id == "fallback":
+        address = AREA
+        backend = FakeBackend([SearchBatch(), SearchBatch(direct=house(title="Учебная улица, 12к2"))])
+        expected = ("review", 2, 0)
+    elif case_id == "truncated":
+        cards = [house(str(i)) for i in range(5)]
+        backend = FakeBackend([SearchBatch(tuple(map(snippet, cards)))], cards)
+        expected = ("review", 1, 4)
+    elif case_id == "blocked":
+        backend, expected = FakeBackend([GeocodingError("blocked", "synthetic")]), ("technical_error", 1, 0)
+    else:
+        backend, expected = FakeBackend([TimeoutError("synthetic")]), ("technical_error", 1, 0)
+    result = run(address, backend)
+    assert (result.status, result.search_count, result.open_count) == expected
+    for key, value in {
+        "case_id": case_id, "status": result.status, "expected_status": expected[0],
+        "search_count": result.search_count, "open_count": result.open_count,
+        "elapsed_ms": result.elapsed_ms, "incomplete": result.incomplete,
+        "selected": result.selected is not None, "trace_count": len(result.trace),
+    }.items():
+        record_property(key, value)
