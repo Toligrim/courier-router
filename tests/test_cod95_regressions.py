@@ -741,3 +741,84 @@ def test_cod105_concurrent_edit_done_and_stale_edit(edit_fixture, monkeypatch):
     assert route["edit_version"] == 1
     assert [v["stop"]["source_row"] for v in route["visits"]] == [2, 1]
     assert route["visits"][1]["stop"]["done"] is True
+
+
+def test_cod105_two_users_have_independent_personal_pins(edit_fixture, edit_client, monkeypatch):
+    f = edit_fixture
+    monkeypatch.delenv("WEB_ALIAS_ADMINS", raising=False)
+    other = "cod105-other"
+    users = web._load_users()
+    users[other] = web._hash_password("synthetic-other-password")
+    web._save_users(users)
+    other_folder = web._user_runs_root(other) / f.run_id
+    other_folder.mkdir(parents=True)
+    (other_folder / "meta.json").write_text(json.dumps({
+        "uploaded_by": other, "depart": "10:00", "end": "depot",
+    }), encoding="utf-8")
+    (other_folder / "route.json").write_bytes((f.folder / "route.json").read_bytes())
+    original_other = (other_folder / "route.json").read_bytes()
+    assert _post_edit(edit_client, f, scope="personal").status_code == 200
+    assert (other_folder / "route.json").read_bytes() == original_other
+    with TestClient(web.create_app("synthetic-secret"), base_url="https://testserver") as client:
+        assert client.post("/login", data={"username": other, "password": "synthetic-other-password"},
+                           follow_redirects=False).status_code == 303
+        assert client.post(f"/routes/{f.run_id}/edit", json={
+            "order": [1], "deleted": [], "coords": {"1": [60.02, 30.02]},
+            "version": 0, "pin_scope": "personal",
+        }).status_code == 200
+    db = Storage(f.cfg.db_path)
+    try:
+        assert db.get_alias(f.raw, f.district) is None
+        db.alias_owner = f.user
+        assert db.get_alias(f.raw, f.district).lat == 60.01
+        db.alias_owner = other
+        assert db.get_alias(f.raw, f.district).lat == 60.02
+        assert db.get_geocode(f.raw, f.district) is None
+        assert db.con.execute("SELECT COUNT(*) FROM address_aliases").fetchone() == (0,)
+    finally:
+        db.con.close()
+    assert json.loads((f.folder / "route.json").read_text())["visits"][0]["stop"]["lat"] == 60.01
+    assert json.loads((other_folder / "route.json").read_text())["visits"][0]["stop"]["lat"] == 60.02
+
+
+def test_cod105_duplicate_json_key_rejected(edit_fixture, edit_client):
+    f = edit_fixture
+    before = _run_bytes(f.folder)
+    response = edit_client.post(f"/routes/{f.run_id}/edit", content=(
+        '{"order":[1],"deleted":[],"coords":{"1":[60.01,30.01],"1":[60.02,30.02]},"version":0}'
+    ), headers={"Content-Type": "application/json"})
+    assert response.status_code == 400
+    assert _run_bytes(f.folder) == before
+
+
+def test_cod105_interrupted_publication_fails_closed(edit_fixture, edit_client):
+    f = edit_fixture
+    recovery = f.folder / ".edit-rollback-synthetic"
+    recovery.mkdir()
+    original = (f.folder / "route.json").read_bytes()
+    (recovery / "route.json").write_bytes(original)
+    assert edit_client.get(f"/routes/{f.run_id}").status_code == 503
+    assert edit_client.get(f"/routes/{f.run_id}/itinerary").status_code == 503
+    assert _post_edit(edit_client, f, scope="route").status_code == 503
+    assert edit_client.post(f"/routes/{f.run_id}/done", json={"row": 1, "done": True}).status_code == 503
+    assert edit_client.post(f"/routes/{f.run_id}/reset", data={"version": "0"}).status_code == 503
+    assert edit_client.post(f"/routes/{f.run_id}/delete").status_code == 503
+    assert (recovery / "route.json").read_bytes() == original
+    assert (f.folder / "route.json").read_bytes() == original
+
+
+def test_cod105_reset_publish_failure_preserves_edited_route(edit_fixture, edit_client, monkeypatch):
+    f = edit_fixture
+    _add_second_stop(f)
+    assert edit_client.post(f"/routes/{f.run_id}/edit", json={
+        "order": [2, 1], "deleted": [], "coords": {}, "version": 0,
+    }).status_code == 200
+    before = _run_bytes(f.folder)
+    replace = route_edit.os.replace
+    def fail(source, target):
+        if Path(target) == f.folder / "route.json" and ".edit-stage-" in str(source):
+            raise OSError("synthetic reset failure")
+        return replace(source, target)
+    monkeypatch.setattr(route_edit.os, "replace", fail)
+    assert edit_client.post(f"/routes/{f.run_id}/reset", data={"version": "1"}).status_code == 400
+    assert _run_bytes(f.folder) == before
