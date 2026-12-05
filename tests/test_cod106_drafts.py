@@ -1,6 +1,7 @@
 """COD-106 offline contracts: synthetic XLSX, real draft/HTTP/storage/policy/solver."""
 from __future__ import annotations
 
+import csv
 import io
 import json
 import socket
@@ -604,3 +605,19 @@ def test_cod106_upload_size_limit(scenario, client, monkeypatch):
     monkeypatch.setattr(drafts, "MAX_UPLOAD_BYTES", 1)
     assert upload(client, scenario.payload).status_code == 413
     assert not list(scenario.root.glob("*/draft.json"))
+
+
+def test_cod106_csv_import_preserves_every_row(scenario, client):
+    stream = io.StringIO()
+    writer = csv.writer(stream, delimiter=";", quoting=csv.QUOTE_ALL)
+    for i in range(1, 7):
+        writer.writerow(["Доставка", 960000 + i, "", "", f"Санкт-Петербург, ул Учебная, д {i}, {PRIVATE}",
+                         "", "", "Бесплатно", ""])
+    payload = stream.getvalue().encode("utf-8")
+    folder = create(client, scenario, payload, suffix=".csv")
+    assert (folder / "input.csv").read_bytes() == payload
+    assert state(folder)["total"] == 6
+    assert action(client, folder, "geocode", 0).status_code == 303
+    saved = state(folder)
+    assert saved["state"] == "ready"
+    assert [r["order_no"] for r in saved["source"]] == list(range(960001, 960007))
