@@ -348,7 +348,11 @@ def geocode_stops(c, stops, store, allow_low_confidence=False, *, geocoder=None,
                 failure_reason = decision.reason_codes[0]
                 _forget_rejected_yandex(store, s.geo)
                 if failure_reason == "strong_mismatch":
-                    raise RuntimeError(f"Строка {s.source_row}: найденный адрес сильно расходится с исходным.")
+                    # Keep provider evidence in the private CLI exception only;
+                    # user_error and structured logs deliberately redact the text.
+                    title = resolver.get("yandex_title")
+                    detail = f" Найдено: {title[:1024]!r}." if isinstance(title, str) and title else ""
+                    raise RuntimeError(f"Строка {s.source_row}: найденный адрес сильно расходится с исходным.{detail}")
                 if failure_reason == "outside_expected_area":
                     raise RuntimeError(f"Строка {s.source_row}: геокодер вернул точку вне СПб/Ленобласти")
                 raise GeocodingError(failure_reason, f"Строка {s.source_row}: недопустимая точка")
