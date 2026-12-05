@@ -82,3 +82,24 @@ DEV dry-run 14 суток не удаляет файлы автоматичес�
 При согласованном изменении drop-in проверить effective unit, daemon-reload,
 перезапустить только целевой сервис, проверить /health, logging.ready и права.
 Не направлять несколько CLI-процессов в один production JSON-файл.
+
+
+## COD-101 — причины структурированного verdict V2
+
+В offline-адаптере resolver v8 (см. [ADDRESS_COMPONENTS.md](ADDRESS_COMPONENTS.md))
+`v2_<component>_missing_request`, `v2_<component>_missing_candidate`,
+`v2_<component>_conflict`, `v2_<component>_ambiguous` различают
+неполноту и явное несовпадение по каждой роли. Дополнительные enum:
+v2_supported_street_correction, v2_request_unresolved,
+v2_candidate_unresolved, v2_dictionary_uncertain, v2_components_match.
+Компоненты ограничены region, district_admin, settlement, street, house,
+block, building, litera, parent_localities, microdistrict, territory,
+snt, areas. Полный список в REASON_CODES и JSON Schema; оба расширены
+additive, schema_version=1 сохраняется. resolver_status также допускает
+rejected и technical_error; legacy strong_mismatch не удалён.
+В диагностике разрешены только коды/статус/версии/уже согласованные поля,
+не ComponentComparison/evidence, title/subtitle, исходный адрес,
+координаты, квартира, provider_ref или exception message.
+Тест schema/allowlist parity и redaction добавлен в COD-101.
+Работающий V1 resolver v7 не переключён; наличие enum не означает
+реального V2 события или разрешения маршрута.

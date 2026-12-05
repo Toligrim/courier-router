@@ -510,3 +510,112 @@ Original не изменяется; effective отличается только 
 resolver, ни cache ещё не переключены; COD-101/102/109 не реализованы.
 Фактические измерения точности street evidence — offline JUnit матрица
 COD-100 после проверки точного candidate SHA.
+
+
+## COD-101 — структурированная проверка кандидата (04.12.2026)
+
+[`address_validation.py`](../src/courier_router/address_validation.py):
+`parse_candidate(ProviderCard)`, `compare_address(request, candidate, enrichment)`
+и адаптер `validate_yandex_candidate` в geocode.py. V2 resolver version 8,
+parser rule version 2 (узкий alias нумерованной линии В.О.), schema 1.
+Это offline-слой для последующей интеграции COD-102/103: действующий
+YandexMapsGeocoder.geocode(), legacy resolver version 7, запросы, cache,
+координатные guards и CLI/UI пока не переключены. Не инвалидировать
+legacy cache до миграции COD-109. Результат сравнения не разрешает маршрут.
+
+### Разбор источника
+
+- ProviderCard хранит неизменённые title/subtitle, is_house, координаты,
+  provider_ref; YResult пока не даёт структурированных полей. Title и
+  subtitle разбираются отдельно, evidence source=provider, ref=title/subtitle,
+  spans относятся к исходному полю. Значения из request не копируются.
+- Для house title — узкая поддержка единственного полного числового
+  фрагмента после явно размеченной улицы: `Учебная улица, 12к2` и
+  `Учебная улица 12к2`. Временный parse marker не меняет исходный текст;
+  offsets восстанавливаются. Только однозначная граница, никаких
+  подстановок номера из запроса. Поля >1024 символов не обрезаются до
+  verified; перебор числовых границ ограничен 32 позициями.
+- В subtitle с явным регионом одно оставшееся самостоятельное
+  немаркированное имя населённого пункта до региона — supported
+  provider_subtitle_locality_slot, kind=None. Для указанного города
+  допустимо точное совпадение полного имени при независимом совпадении
+  региона; это не подтверждает юридический тип населённого пункта.
+  Для явно типизированной деревни/посёлка отсутствующий тип оставляет
+  ambiguous. Другие неразобранные фрагменты не игнорируются; исключения
+  только явное название страны Россия/РФ и misplaced_flat_marker.
+  Эту узкую конвенцию необходимо проверить на реальных карточках в COD-115.
+- Противоречащие явные значения в title/subtitle дают conflict,
+  не перезаписываются. Синтетический default города СПб не конфликтует
+  с явно указанным вложенным городом в пределах федерального региона.
+  Несколько областей одного типа без доказанной иерархии неоднозначны.
+  Координаты, rank, courier_zone и сходство отдельных слов не являются
+  evidence совпадения.
+
+### Решение по компонентам
+
+`ValidationResult` содержит status, resolver_version, parser_version,
+reason_codes, ambiguous и отдельные ComponentComparison с evidence
+обеих сторон. Регион, settlement, улица, полный номер дома обязательны;
+район, parent localities, мкр/тер/СНТ и модификаторы проверяются по роли.
+Явные различия — conflict, отсутствующее значение — missing_request
+или missing_candidate, обе отсутствующие необязательные части —
+not_applicable; неизвестное или неоднозначное критичное поле не verified.
+Номер 12 не равен 12а/12/3/12-14, если обе стороны представляют видимые
+полные номера; корпус не приравнивается к строению. Дополнительный
+корпус кандидата при отсутствии корпуса в запросе требует review.
+Сравнение улиц точное, с узким alias линий В.О.; допустим только
+доказанный COD-100 unique GAR street correction с совпадающим original,
+версиями и evidence. Сохранено узкое правило Коменданский →
+Комендантский для проспекта в СПб (не глобальная fuzzy-замена).
+GAR context_conflict/ambiguity не подменяют provider evidence и не дают
+verified. Другие исправления не угадываются.
+
+Приоритет: explicit conflict → rejected, неоднозначность/неполнота/
+non-house → review, полное доказанное совпадение → verified.
+`legacy_status` отображает rejected в strong_mismatch для совместимости
+с контрактом; это только отображение статуса, не допуск координат.
+Пустой завершённый поиск — not_found; ошибка сети, блокировка, timeout,
+повреждённая карточка — technical_error с безопасными кодами. Неполная
+карточка и ambiguity не not_found. Географические bounds и проверка
+NaN/Inf остаются отдельным gate COD-103. В частности out-of-area
+в 31-case corpus имеет text verdict verified, а route outcome
+blocked_outside; новый тест не вызывает route policy.
+
+### Приёмка
+
+Не менять 31-case fixture и существующие strict XFAIL V1: тест
+`tests/test_cod101_address_validation.py` сравнивает новый V2 адаптер
+со всеми 31 исходными expected verdict. Ожидается 11 verified,
+6 review, 14 rejected; четыре известных расхождения V1 исправляются
+в V2 verdict (micro-omitted → review; territory-conflict,
+numbered-settlement-conflict, wrong-region → rejected).
+Дополнительные случаи: критичные missing, неполные/различные номера,
+несовпадающие роли, подмножества слов, противоречия provider,
+неоднозначность, источники evidence, ошибки поиска, known typo,
+GAR correction, diagnostics privacy.
+
+Фактический offline-прогон exact SHA
+`93beefb4d6529f42bb3dc72e99db989f4c046a8a` (base
+`30350d54a48ef3184d0f116f6bbf2b3ba45b33e9`):
+79 PASS COD-101, 181 PASS parser/GAR/dictionary/FNS/diagnostics,
+27 PASS/4 XFAIL COD-95 legacy contract, полный разрешённый suite
+719 PASS/7 XFAIL/17 deselected, 0 FAIL/XPASS. git diff --check,
+pip check и compileall PASS; все exit codes 0. ARM64 CPython 3.13.14,
+Bubblewrap --unshare-net по отчёту агента; три известные
+Starlette/httpx deprecation warnings. В 31 V2 сценарии 11 verified,
+6 review, 14 rejected, 0 расхождений с контрактом.
+
+Независимо проверены SHA-256 ZIP и всех 31 файлов его manifest,
+отдельный отчёт, SHA-256 восьми изменённых исходных файлов, 39/39
+dependency pins, 131 reason-code enum parity, JUnit counts, 31 ID и
+вердикты в focused/full JUnit. COD-95 fixture неизменён. Артефакты
+в COD-101 Resources; отдельного повторного запуска pytest на Pi
+при review не выполнялось. 17 исключённых OCR cases не покрыты
+(COD-113); число deselected подтверждается отчётом/логами, не JUnit.
+Legacy XFAIL не объявлять исправленными в действующем pipeline до
+его переключения. Никаких route outcomes V2 и live provider calls
+в этом тестировании: synthetic verdict не является разрешением
+маршрута. Live проверка конвенций title/subtitle и производительности
+— COD-115; ranking, fallback query, route permission и cache migration
+остаются COD-102/103/109. До интеграции не активировать V2 verdict
+в обход отдельной проверки координат и policy.

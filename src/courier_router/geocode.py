@@ -530,6 +530,35 @@ class DaDataGeocoder:
         )
 
 
+def validate_yandex_candidate(address: str, result, *, courier_zone: str = "", enrichment=None):
+    """V2 validator adapter for a returned YResult, not a search/route decision.
+
+    Legacy geocode(), RESOLVER_VERSION=7 and cache stay unchanged until the
+    ranking and route-policy integration (COD-102/103/109). The new result
+    carries STRUCTURED_RESOLVER_VERSION=8, not the legacy cache namespace.
+    """
+    from .address_components import parse_address
+    from .address_validation import ProviderCard, compare_address, lookup_failure, parse_candidate
+
+    if result is None:
+        return lookup_failure()
+    if isinstance(result, GeocodingError):
+        return lookup_failure(result.code)
+    if isinstance(result, Exception):
+        from .diagnostics import error_reason
+        return lookup_failure(error_reason(result))
+    if (not isinstance(getattr(result, "title", None), str)
+            or not isinstance(getattr(result, "subtitle", None), str)
+            or type(getattr(result, "is_house", None)) is not bool):
+        return lookup_failure("extraction")
+    request = parse_address(address, courier_zone)
+    card = ProviderCard(title=result.title, subtitle=result.subtitle,
+                        is_house=result.is_house, lat=getattr(result, "lat", None),
+                        lon=getattr(result, "lon", None),
+                        provider_ref=getattr(result, "url", None))
+    return compare_address(request, parse_candidate(card), enrichment)
+
+
 class YandexMapsGeocoder:
     """Primary geocoder using the same Yandex Maps lookup as the cross-check."""
 
