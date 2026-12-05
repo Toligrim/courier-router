@@ -20,8 +20,6 @@ from courier_router import cli, drafts, web, yandex_maps
 from courier_router.config import Config
 from courier_router.domain import GeoPoint
 from courier_router.errors import GeocodingError
-from courier_router.route_edit import RouteRecoveryRequired
-from courier_router.storage import Storage
 
 
 PRIVATE = "кв. 9876"
@@ -381,7 +379,10 @@ def test_cod106_expiry_cleanup_and_completed_retention(scenario, client):
     assert client.get(f"/routes/{folder.name}/draft").status_code == 410
     assert action(client, folder, "geocode", 0).status_code == 410
     new_folder = create(client, scenario)
-    assert new_folder == folder and state(folder)["expires_at"] > time.time()
+    assert new_folder != folder and state(new_folder)["expires_at"] > time.time()
+    assert not folder.exists()
+    assert action(client, folder, "geocode", 0).status_code == 404
+    folder = new_folder
     assert action(client, folder, "geocode", 0).status_code == 303
     assert action(client, folder, "finalize", 1).status_code == 303
     completed = state(folder)
