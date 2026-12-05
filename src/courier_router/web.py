@@ -2407,6 +2407,20 @@ def _route_page(user: str, run_id: str, meta: dict, route: dict) -> str:
     return _shell(f"Маршрут {meta.get('date', '')}", body, user, head)
 
 
+def _recompute_route_in_worker(c: Config, folder: Path, order_rows: list[int],
+                               deleted_rows: set[int],
+                               coord_overrides: dict[int, tuple[float, float]]) -> dict:
+    """Own the SQLite connection entirely inside the synchronous worker."""
+    store = Storage(c.db_path)
+    try:
+        # Roll back any pending transaction on failure. Existing explicit commits
+        # (including aliases) retain their V1 semantics until COD-105.
+        with store.con:
+            return recompute_route(c, folder, order_rows, deleted_rows, coord_overrides, store)
+    finally:
+        store.con.close()
+
+
 def create_app(session_secret: str | None = None) -> FastAPI:
     secret = session_secret or os.getenv("WEB_SESSION_SECRET")
     if not secret:
@@ -2594,10 +2608,9 @@ def create_app(session_secret: str | None = None) -> FastAPI:
         if not order_rows:
             return HTMLResponse("Пустой порядок точек", status_code=400)
 
-        store = Storage(c.db_path)
         try:
             await run_in_threadpool(
-                recompute_route, c, folder, order_rows, deleted_rows, coord_overrides, store
+                _recompute_route_in_worker, c, folder, order_rows, deleted_rows, coord_overrides
             )
         except Exception as exc:  # noqa: BLE001
             log_event("route.edit.failed", level=40, exc_info=True, run_id=run_id)
