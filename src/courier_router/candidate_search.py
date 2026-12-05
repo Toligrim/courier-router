@@ -26,6 +26,7 @@ MAX_PRIMARY_OPENS = 4
 MAX_FALLBACK_OPENS = 2
 MAX_SEARCHES = 2
 MAX_OPENS = MAX_PRIMARY_OPENS + MAX_FALLBACK_OPENS
+MAX_SELECTION_SECONDS = 60
 _CRITICAL = ("region", "settlement", "street", "house")
 _OPTIONAL = ("district_admin", "block", "building", "litera")
 _GEOGRAPHIC = _CRITICAL + _OPTIONAL
@@ -219,6 +220,12 @@ def select_candidate(request: AddressComponents, backend: SearchBackend,
     def elapsed(s):
         return max(0, round((monotonic() - s) * 1000))
 
+    def check_deadline():
+        # Cooperative wall budget: never start another provider call or
+        # confirm a late result. The backend owns individual operation timeouts.
+        if monotonic() - start >= MAX_SELECTION_SECONDS:
+            raise GeocodingError("timeout", "selection wall budget exhausted")
+
     def result(status, reasons, selected=None):
         return SelectionResult(status, tuple(dict.fromkeys(reasons)), tuple(candidates),
                                selected, tuple(trace), searches, opens, incomplete, elapsed(start))
@@ -259,16 +266,19 @@ def select_candidate(request: AddressComponents, backend: SearchBackend,
         if query.kind == "fallback" and (incomplete or any(
                 c.verdict.status == "verified" for c in candidates)):
             break
-        searches += 1
         started = monotonic()
         try:
+            check_deadline()
+            searches += 1
             batch = backend.search(query)
+            check_deadline()
             if not isinstance(batch, SearchBatch) or type(batch.complete) is not bool:
                 raise GeocodingError("extraction", "invalid search result")
             if batch.direct is not None and batch.snippets:
                 raise GeocodingError("extraction", "mixed direct and list result")
             if batch.direct is not None:
                 verdict = remember(batch.direct, query.kind, None)
+                check_deadline()
                 trace.append(Trace(query.kind, "search", verdict.status, elapsed(started),
                                    reason_codes=verdict.reason_codes))
                 incomplete |= not batch.complete
@@ -283,6 +293,7 @@ def select_candidate(request: AddressComponents, backend: SearchBackend,
             budget = MAX_PRIMARY_OPENS if query.kind == "primary" else MAX_FALLBACK_OPENS
             incomplete |= not batch.complete or len(batch.snippets) > len(snippets) or len(snippets) > budget
             ranked = _rank(request, snippets, enrichment)
+            check_deadline()
             trace.append(Trace(query.kind, "search", "review" if snippets or incomplete else "not_found",
                                elapsed(started)))
             for rank, (_, index, snippet, verdict) in enumerate(ranked, 1):
@@ -292,10 +303,14 @@ def select_candidate(request: AddressComponents, backend: SearchBackend,
             return error(exc, query.kind, "search", started)
 
         for rank, (_, index, snippet, _) in enumerate(ranked[:budget], 1):
-            opens += 1
             started = monotonic()
             try:
-                verdict = remember(backend.open_candidate(snippet), query.kind, index)
+                check_deadline()
+                opens += 1
+                card = backend.open_candidate(snippet)
+                check_deadline()
+                verdict = remember(card, query.kind, index)
+                check_deadline()
                 trace.append(Trace(query.kind, "open", verdict.status, elapsed(started),
                                    index, rank, verdict.reason_codes))
             except Exception as exc:
