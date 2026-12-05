@@ -11,7 +11,7 @@ from time import monotonic
 from typing import Literal, Protocol
 
 from .address_components import (
-    AddressComponents, Evidence, PARSER_VERSION, parse_address, render_query,
+    AddressComponents, Evidence, PARSER_VERSION, SCHEMA_VERSION, parse_address, render_query,
 )
 from .address_validation import (
     ProviderCard, ValidationResult, STRUCTURED_RESOLVER_VERSION,
@@ -107,7 +107,8 @@ def _known(component) -> bool:
 
 
 def _safe_components(parts: AddressComponents) -> bool:
-    if _unresolved(parts) or not all(_known(getattr(parts, k)) for k in _CRITICAL):
+    if (parts.schema_version != SCHEMA_VERSION or _unresolved(parts)
+            or not all(_known(getattr(parts, k)) for k in _CRITICAL)):
         return False
     for key in _OPTIONAL:
         c = getattr(parts, key)
