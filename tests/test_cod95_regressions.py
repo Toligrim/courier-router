@@ -5,9 +5,12 @@ import re
 import socket
 import sqlite3
 import sys
+import threading
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
@@ -18,6 +21,7 @@ from courier_router.geocode import YandexMapsGeocoder
 from courier_router.parsing import read_table
 from courier_router.pdf_converter import parse_ocr_text, write_xlsx
 from courier_router.storage import Storage
+from courier_router.routing import ORSRouter
 
 
 CORPUS = json.loads(
@@ -249,7 +253,11 @@ def test_synthetic_ocr_to_xlsx(tmp_path):
 
 
 class _Router:
+    def __init__(self):
+        self.matrix_threads = []
+
     def matrix(self, coords):
+        self.matrix_threads.append(threading.get_ident())
         size = len(coords)
         return ([[0 if i == j else 300 for j in range(size)] for i in range(size)],
                 [[0 if i == j else 1000 for j in range(size)] for i in range(size)])
@@ -264,7 +272,8 @@ def edit_fixture(monkeypatch, tmp_path):
                           tile_url="https://example.invalid/{z}/{x}/{y}",
                           tile_user_agent="cod95-test")
     monkeypatch.setattr(web, "Config", lambda: cfg)
-    monkeypatch.setattr(cli, "get_router", lambda c: _Router())
+    router = _Router()
+    monkeypatch.setattr(cli, "get_router", lambda c: router)
     monkeypatch.setattr(cli, "get_geocoder", lambda c: None)
     monkeypatch.setattr(cli, "depot", lambda c, g: GeoPoint(
         60.0, 30.0, "synthetic", "Учебная база", "verified", 1.0))
@@ -289,14 +298,40 @@ def edit_fixture(monkeypatch, tmp_path):
     route = {"visits": [{"stop": stop}], "geometry": [], "warnings": []}
     (folder / "route.json").write_text(json.dumps(route), encoding="utf-8")
     return SimpleNamespace(cfg=cfg, folder=folder, run_id=run_id, user=user,
-                           password=password, raw=raw, district=district)
+                           password=password, raw=raw, district=district, router=router)
 
 
-@pytest.mark.xfail(strict=True, raises=KnownV1Gap,
-                   reason="COD-104: V1 SQLite connection crosses web worker thread")
-def test_web_manual_coordinate_real_sqlite(edit_fixture, monkeypatch, record_property):
-    f = edit_fixture
-    original = (f.folder / "route.json").read_bytes()
+@pytest.fixture
+def edit_connections(edit_fixture, monkeypatch):
+    """Observe actual SQLite connections without relaxing the thread guard."""
+    original_connect = sqlite3.connect
+    test_thread = threading.get_ident()
+    tracking = SimpleNamespace(connections=[], timeout=None)
+
+    class TrackedConnection(sqlite3.Connection):
+        def close(self):
+            self.transaction_at_close = self.in_transaction
+            super().close()
+            self.close_threads.append(threading.get_ident())
+
+    def connect(path, *args, **kwargs):
+        if Path(path) != Path(edit_fixture.cfg.db_path) or threading.get_ident() == test_thread:
+            return original_connect(path, *args, **kwargs)
+        kwargs["factory"] = TrackedConnection
+        if tracking.timeout is not None:
+            kwargs["timeout"] = tracking.timeout
+        con = original_connect(path, *args, **kwargs)
+        con.created_thread = threading.get_ident()
+        con.close_threads = []
+        tracking.connections.append(con)
+        return con
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    return tracking
+
+
+@pytest.fixture
+def edit_errors(monkeypatch):
     errors = []
 
     def capture(event, **fields):
@@ -304,29 +339,172 @@ def test_web_manual_coordinate_real_sqlite(edit_fixture, monkeypatch, record_pro
             errors.append(sys.exc_info()[1])
 
     monkeypatch.setattr(web, "log_event", capture)
+    return errors
+
+
+@pytest.fixture
+def edit_client(edit_fixture):
+    f = edit_fixture
     with TestClient(web.create_app("synthetic-secret"), base_url="https://testserver") as client:
         login = client.post("/login", data={"username": f.user, "password": f.password},
                             follow_redirects=False)
         assert login.status_code == 303
-        response = client.post(f"/routes/{f.run_id}/edit",
-                               json={"order": [1], "deleted": [], "coords": {"1": [60.01, 30.01]}})
-    record_property("http_status", response.status_code)
-    db = Storage(f.cfg.db_path)
-    try:
-        alias = db.get_alias(f.raw, f.district)
-        if response.status_code == 400 and len(errors) == 1 and isinstance(errors[0], sqlite3.ProgrammingError):
-            assert "same thread" in str(errors[0]).lower()
-            assert alias is None
-            assert (f.folder / "route.json").read_bytes() == original
-            raise KnownV1Gap("actual web coordinate edit failed in SQLite worker")
+        yield client
+
+
+def _post_edit(client, f, lat=60.01, lon=30.01):
+    return client.post(f"/routes/{f.run_id}/edit",
+                       json={"order": [1], "deleted": [], "coords": {"1": [lat, lon]}})
+
+
+def _assert_worker_connections(tracking, expected_count):
+    assert len(tracking.connections) == expected_count
+    for con in tracking.connections:
+        assert con.close_threads == [con.created_thread]
+        assert con.transaction_at_close is False
+
+
+def test_web_manual_coordinate_real_sqlite(edit_fixture, edit_client, edit_connections,
+                                           edit_errors, record_property):
+    """Former strict COD-104 XFAIL: run real recompute and SQLite through HTTP twice."""
+    f = edit_fixture
+    original = (f.folder / "route.json").read_bytes()
+    for lat, lon in [(60.01, 30.01), (60.02, 30.02)]:
+        response = _post_edit(edit_client, f, lat, lon)
         assert response.status_code == 200 and response.json() == {"ok": True}
-        assert alias is not None and (alias.lat, alias.lon) == (60.01, 30.01)
+        db = Storage(f.cfg.db_path)
+        try:
+            alias = db.get_alias(f.raw, f.district)
+            assert alias is not None and (alias.lat, alias.lon) == (lat, lon)
+        finally:
+            db.con.close()
         route = json.loads((f.folder / "route.json").read_text())
         assert route["manually_edited"] is True
-        assert route["visits"][0]["stop"]["lat"] == 60.01
+        stop = route["visits"][0]["stop"]
+        assert (stop["lat"], stop["lon"]) == (lat, lon)
         assert (f.folder / "route.original.json").read_bytes() == original
+    record_property("http_status", response.status_code)
+    assert edit_errors == []
+    _assert_worker_connections(edit_connections, 2)
+    assert f.router.matrix_threads == [con.created_thread for con in edit_connections.connections]
+    assert edit_connections.connections[0] is not edit_connections.connections[1]
+
+
+def test_web_manual_coordinate_ors_failure_closes_and_can_retry(
+        edit_fixture, edit_client, edit_connections, edit_errors, monkeypatch):
+    f = edit_fixture
+    original = (f.folder / "route.json").read_bytes()
+    requests = []
+
+    def fail(request):
+        requests.append(request)
+        return httpx.Response(503, json={"error": "synthetic unavailable"})
+
+    # Exercise the actual ORS adapter with an offline HTTP transport.
+    router = ORSRouter("synthetic-key")
+    router.client.close()
+    with httpx.Client(transport=httpx.MockTransport(fail)) as transport_client:
+        router.client = transport_client
+        monkeypatch.setattr(cli, "get_router", lambda c: router)
+        response = _post_edit(edit_client, f)
+    assert response.status_code == 400
+    assert len(requests) == 3 and all("/matrix/" in req.url.path for req in requests)
+    assert len(edit_errors) == 1 and isinstance(edit_errors[0], httpx.HTTPStatusError)
+    assert edit_errors[0].response.status_code == 503
+    assert (f.folder / "route.json").read_bytes() == original
+    assert not (f.folder / "route.original.json").exists()
+    _assert_worker_connections(edit_connections, 1)
+    # Previously committed alias rollback is deliberately not part of COD-104.
+    monkeypatch.setattr(cli, "get_router", lambda c: f.router)
+    assert _post_edit(edit_client, f, 60.03, 30.03).status_code == 200
+    _assert_worker_connections(edit_connections, 2)
+    assert len(edit_errors) == 1
+
+
+def test_web_manual_coordinate_busy_closes_and_can_retry(
+        edit_fixture, edit_client, edit_connections, edit_errors):
+    f = edit_fixture
+    original = (f.folder / "route.json").read_bytes()
+    db = Storage(f.cfg.db_path)
+    db.con.close()
+    # Real SQLite contention. Shorten only the test connection's busy timeout.
+    edit_connections.timeout = 0.05
+    with closing(sqlite3.connect(f.cfg.db_path)) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        try:
+            response = _post_edit(edit_client, f)
+            assert response.status_code == 400
+            assert len(edit_errors) == 1
+            error = edit_errors[0]
+            assert isinstance(error, sqlite3.OperationalError)
+            assert error.sqlite_errorcode in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+            assert (f.folder / "route.json").read_bytes() == original
+            assert blocker.execute("SELECT COUNT(*) FROM address_aliases").fetchone() == (0,)
+            _assert_worker_connections(edit_connections, 1)
+        finally:
+            blocker.rollback()
+    assert _post_edit(edit_client, f).status_code == 200
+    _assert_worker_connections(edit_connections, 2)
+    assert len(edit_errors) == 1
+
+
+def test_web_manual_coordinate_pending_transaction_rolled_back(
+        edit_fixture, edit_client, edit_connections, edit_errors):
+    f = edit_fixture
+    original = (f.folder / "route.json").read_bytes()
+    db = Storage(f.cfg.db_path)
+    try:
+        # RAISE(FAIL) deliberately leaves the preceding trigger write pending.
+        db.con.executescript("""
+            CREATE TABLE rollback_probe (value INTEGER);
+            CREATE TRIGGER synthetic_alias_failure BEFORE INSERT ON address_aliases
+            BEGIN
+                INSERT INTO rollback_probe VALUES (1);
+                SELECT RAISE(FAIL, 'synthetic write failure');
+            END;
+        """)
     finally:
         db.con.close()
+    response = _post_edit(edit_client, f)
+    assert response.status_code == 400
+    assert len(edit_errors) == 1 and isinstance(edit_errors[0], sqlite3.IntegrityError)
+    assert (f.folder / "route.json").read_bytes() == original
+    _assert_worker_connections(edit_connections, 1)
+    with closing(sqlite3.connect(f.cfg.db_path)) as con:
+        assert con.execute("SELECT COUNT(*) FROM rollback_probe").fetchone() == (0,)
+        assert con.execute("SELECT COUNT(*) FROM address_aliases").fetchone() == (0,)
+
+
+def test_web_manual_coordinate_schema_failure_closes(
+        edit_fixture, edit_client, edit_connections, edit_errors):
+    f = edit_fixture
+    original = (f.folder / "route.json").read_bytes()
+    Path(f.cfg.db_path).write_bytes(b"synthetic invalid sqlite header")
+    response = _post_edit(edit_client, f)
+    assert response.status_code == 400
+    assert len(edit_errors) == 1 and isinstance(edit_errors[0], sqlite3.DatabaseError)
+    _assert_worker_connections(edit_connections, 1)
+    assert (f.folder / "route.json").read_bytes() == original
+
+
+def test_web_manual_coordinate_requires_owner_before_opening_sqlite(
+        edit_fixture, edit_client, edit_connections, edit_errors):
+    f = edit_fixture
+    original = (f.folder / "route.json").read_bytes()
+    edit_client.get("/logout")
+    assert _post_edit(edit_client, f).status_code == 401
+    users = web._load_users()
+    users["cod104-other"] = web._hash_password("synthetic-other-password")
+    web._save_users(users)
+    login = edit_client.post("/login", data={"username": "cod104-other",
+                                            "password": "synthetic-other-password"},
+                             follow_redirects=False)
+    assert login.status_code == 303
+    assert _post_edit(edit_client, f).status_code == 404
+    assert edit_errors == []
+    _assert_worker_connections(edit_connections, 0)
+    assert not Path(f.cfg.db_path).exists()
+    assert (f.folder / "route.json").read_bytes() == original
 
 
 @pytest.mark.xfail(strict=True, raises=KnownV1Gap,

@@ -42,7 +42,13 @@ class Storage:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.con = sqlite3.connect(self.path)
-        self.con.executescript(SCHEMA)
+        try:
+            self.con.executescript(SCHEMA)
+        except BaseException:
+            # Initialization can fail (e.g. busy or invalid database). The caller
+            # has not received a Storage instance yet, so close it here.
+            self.con.close()
+            raise
 
     @staticmethod
     def key(address: str, district: str = "") -> str:
