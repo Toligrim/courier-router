@@ -27,6 +27,7 @@ from .storage import Storage
 
 SCHEMA_VERSION = 1
 TTL_SECONDS = 7 * 24 * 60 * 60
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_STOPS = 200
 MAX_ACTIVE_DRAFTS = 20
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
@@ -79,8 +80,13 @@ def _validate_parameters(day, depart, end):
     cli.minutes(depart)
 
 
+def _pretty_size(value):
+    return len(json.dumps(value, ensure_ascii=False, indent=2,
+                          allow_nan=False).encode("utf-8")) + 1
+
+
 def _save(folder, state):
-    if len(_json_bytes(state)) > MAX_DRAFT_BYTES:
+    if _pretty_size(state) > MAX_DRAFT_BYTES:
         raise DraftLimit("Draft size limit exceeded")
     write_private_json(folder / "draft.json", state)
 
@@ -91,7 +97,7 @@ def _load(folder, owner, *, check_expiry=True):
         if meta.get("uploaded_by") != owner:
             raise DraftNotFound()
         path = folder / "draft.json"
-        if path.stat().st_size > MAX_DRAFT_BYTES * 2:
+        if path.stat().st_size > MAX_DRAFT_BYTES:
             raise DraftConflict("Oversized persisted draft")
         state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -121,7 +127,14 @@ def _cleanup_and_count(root, owner):
     """Only this owner's incomplete, expired draft folders; never completed runs."""
     active = 0
     for folder in root.iterdir():
-        if not folder.is_dir() or not re.fullmatch(r"[0-9a-f]{32}", folder.name):
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        if folder.name.startswith(".draft-init-"):
+            # This scan holds the user creation lock; no live importer owns it.
+            if time.time() - folder.stat().st_mtime >= TTL_SECONDS:
+                shutil.rmtree(folder)
+            continue
+        if not re.fullmatch(r"[0-9a-f]{32}", folder.name):
             continue
         if not (folder / "draft.json").is_file():
             continue
@@ -148,6 +161,10 @@ def create_draft(c, root: Path, owner: str, payload: bytes, suffix: str,
                  filename: str, day: str, depart: str, end: str):
     """Identical input and parameters in an owner's namespace reuse one run."""
     _validate_parameters(day, depart, end)
+    if c.llm_provider != "none":
+        raise DraftConflict("Draft workflow requires LLM_PROVIDER=none")
+    if len(payload) > MAX_UPLOAD_BYTES:
+        raise DraftLimit("Draft upload too large")
     if suffix not in (".xlsx", ".csv", ".pdf"):
         raise ValueError("Invalid draft file type")
     key = _digest([hashlib.sha256(payload).hexdigest(), suffix, day, depart, end])[:32]
@@ -191,7 +208,7 @@ def create_draft(c, root: Path, owner: str, payload: bytes, suffix: str,
                     if (not source or len(source) > MAX_STOPS
                             or len(set(ids)) != len(ids)
                             or any(type(i) is not int or i <= 0 for i in ids)
-                            or len(_json_bytes(source)) > MAX_SOURCE_BYTES):
+                            or _pretty_size(source) > MAX_SOURCE_BYTES):
                         raise DraftLimit("Draft stop or input size limit")
                     state["source"] = source
                     state["total"] = len(source)
@@ -262,7 +279,7 @@ def _geocode_row(c, store, geocoder, source, prior):
               "coord_status": stop.coord_status, "coord_note": stop.coord_note,
               "warnings": stop.warnings}
     try:
-        if len(_json_bytes(result)) > MAX_RESULT_BYTES:
+        if _pretty_size(result) > MAX_RESULT_BYTES:
             raise ValueError("Oversized evidence")
     except (ValueError, TypeError, OverflowError):
         # Invalid/oversized evidence must never become accepted or be silently
@@ -287,7 +304,10 @@ def _diagnostics(folder, state):
 def _close_client(obj):
     client = getattr(obj, "client", None)
     if client is not None:
-        client.close()
+        try:
+            client.close()
+        except Exception:
+            log_event("draft.client.close.failed", level=40, exc_info=True)
 
 
 def geocode_draft(c, folder, owner):
@@ -298,6 +318,13 @@ def geocode_draft(c, folder, owner):
         _check_stamp(c, state)
         targets = [i for i, row in enumerate(state["rows"]) if row["status"] in RETRY_ROWS]
         if not targets:
+            # A worker may have died after its final row checkpoint but before
+            # publishing the aggregate state. Recover without a provider call.
+            _diagnostics(folder, state)
+            ready = all(row["status"] == "accepted" for row in state["rows"])
+            state.update(state="ready" if ready else "needs_review", retryable=False,
+                         reason_codes=[])
+            _save(folder, state)
             return state
         state.update(state="geocoding", phase="geocode", retryable=True, reason_codes=[])
         _save(folder, state)
@@ -316,7 +343,8 @@ def geocode_draft(c, folder, owner):
                 _save(folder, state)
             _diagnostics(folder, state)
             ready = all(row["status"] == "accepted" for row in state["rows"])
-            state.update(state="ready" if ready else "needs_review", retryable=not ready)
+            state.update(state="ready" if ready else "needs_review",
+                         retryable=any(row["status"] in RETRY_ROWS for row in state["rows"]))
         except DraftConflict:
             raise
         except Exception as exc:
