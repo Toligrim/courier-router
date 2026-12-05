@@ -22,6 +22,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.sessions import SessionMiddleware
 
 from .cli import cmd_plan, recompute_route, restore_route
+from . import drafts
 from .config import Config
 from .route_policy import RoutePolicy
 from .route_edit import RouteRecoveryRequired, StaleRoute, route_lock, route_version, mark_done
@@ -2155,6 +2156,104 @@ def _plural_ru(number: int, one: str, few: str, many: str) -> str:
     return many
 
 
+def _drafts_enabled() -> bool:
+    # Development opt-in only: existing V1 upload/build path stays the default.
+    return os.getenv("WEB_DRAFTS_ENABLED", "0") == "1"
+
+
+_DRAFT_LABELS = {
+    "parsed": "Импорт завершён", "geocoding": "Проверка адресов не завершена",
+    "needs_review": "Требуется проверка адресов", "ready": "Готов к расчёту",
+    "routing": "Расчёт не завершён", "completed": "Готовый маршрут",
+    "failed": "Ошибка", "pending": "Не проверен", "accepted": "Допущен",
+    "review": "Нужно подтверждение", "rejected": "Адрес отклонён",
+    "not_found": "Не найден", "technical_error": "Ошибка поиска",
+}
+
+
+def _draft_history(user: str) -> str:
+    root = _user_runs_root(user)
+    if not root.is_dir():
+        return ""
+    items = []
+    for folder in root.iterdir():
+        if not folder.name.isalnum() or not (folder / "draft.json").is_file():
+            continue
+        try:
+            state = drafts.read_draft(folder, user)
+        except (drafts.DraftExpired, drafts.DraftNotFound, drafts.DraftConflict,
+                RouteRecoveryRequired, OSError, ValueError, KeyError, TypeError):
+            continue
+        if state["state"] == "completed":
+            continue
+        count = "число заказов не установлено" if state["phase"] == "parse" else f'{state["total"]} заказов'
+        items.append((state["created_at"],
+                      f'<div class="run"><div class="run-main"><div class="run-title">{html.escape(state["date"])}</div>'
+                      f'<div class="run-meta">{html.escape(_DRAFT_LABELS[state["state"]])} · {count}</div></div>'
+                      f'<a class="btn secondary" href="/routes/{folder.name}/draft">Открыть черновик</a></div>'))
+    if not items:
+        return ""
+    return '<section class="card"><h2>Мои черновики</h2><div class="run-list">' + "".join(
+        item[1] for item in sorted(items, reverse=True)
+    ) + "</div></section>"
+
+
+def _draft_page(user: str, run_id: str, state: dict) -> str:
+    rows = state["rows"]
+    accepted = sum(row["status"] == "accepted" for row in rows)
+    retry = any(row["status"] in drafts.RETRY_ROWS for row in rows)
+    total = state["total"]
+    details = []
+    for source, row in zip(state["source"], rows):
+        reasons = ", ".join(row["reason_codes"])
+        details.append(
+            f'<li>Строка {source["source_row"]}, заказ №{html.escape(str(source["order_no"]))}: '
+            f'{html.escape(_DRAFT_LABELS[row["status"]])}'
+            f' <span class="muted">{html.escape(reasons)}</span></li>'
+        )
+    phase = state["phase"]
+    action = ""
+    if phase == "geocode" and (retry or state["state"] in ("parsed", "geocoding", "failed")):
+        action = (f'<form method="post" action="/routes/{run_id}/draft/geocode">'
+                  '<button class="btn" type="submit">Проверить непроверенные адреса</button></form>')
+    if state["state"] == "ready" or phase == "routing" and state["state"] in ("failed", "routing"):
+        action = (f'<form method="post" action="/routes/{run_id}/draft/finalize">'
+                  '<button class="btn" type="submit">Рассчитать маршрут</button></form>')
+    if phase == "parse":
+        summary = "Файл сохранён, но таблица не разобрана. Число заказов не установлено. Загрузите исправленный файл."
+    else:
+        summary = f"Всего заказов: {total}. Допущено: {accepted}. Не допущено: {total - accepted}."
+    if phase != "parse" and any(row["status"] in ("review", "rejected") for row in rows):
+        summary += " Неподтверждённые или конфликтующие адреса блокируют расчёт. Интерфейс подтверждения ещё не включён."
+    body = f"""<section class="card">
+<h1>Черновик маршрута</h1>
+<p>{html.escape(_DRAFT_LABELS[state["state"]])}</p>
+<p>{html.escape(summary)}</p>
+<p class="muted">{html.escape(", ".join(state["reason_codes"]))}</p>
+<ul>{"".join(details)}</ul>
+{action}
+<a class="btn secondary" href="/">К списку маршрутов</a>
+<form method="post" action="/routes/{run_id}/delete" onsubmit="return confirm('Удалить черновик?')">
+<button class="btn secondary" type="submit">Удалить черновик</button></form>
+</section>"""
+    return _shell("Черновик маршрута", body, user)
+
+
+def _draft_error(exc):
+    if isinstance(exc, drafts.DraftNotFound):
+        return HTMLResponse("Черновик не найден", status_code=404)
+    if isinstance(exc, drafts.DraftExpired):
+        return HTMLResponse("Срок хранения черновика истёк. Загрузите файл заново.", status_code=410)
+    if isinstance(exc, drafts.DraftConflict):
+        return HTMLResponse("Черновик не готов к действию или изменилась политика. Обновите страницу.", status_code=409)
+    if isinstance(exc, drafts.DraftLimit):
+        return HTMLResponse("Превышен лимит черновиков или объёма данных.", status_code=413)
+    if isinstance(exc, RouteRecoveryRequired):
+        return HTMLResponse("Маршрут требует восстановления.", status_code=503)
+    log_event("draft.request.failed", level=40, exc_info=True)
+    return HTMLResponse("Не удалось выполнить операцию с черновиком.", status_code=400)
+
+
 def _home_page(user: str, error: str = "") -> str:
     err = _build_error(error)
     runs_html = ""
@@ -2188,6 +2287,7 @@ def _home_page(user: str, error: str = "") -> str:
     if not runs_html:
         runs_html = '<div class="empty-state">Пока нет рассчитанных маршрутов.</div>'
     today = date.today().isoformat()
+    drafts_html = _draft_history(user) if _drafts_enabled() else ""
     body = f"""{err}
 <section class="card">
   <h1>Новый маршрут</h1>
@@ -2223,6 +2323,7 @@ def _home_page(user: str, error: str = "") -> str:
     <div class="toolbar"><button class="btn" id="build-submit" type="submit" disabled>Построить маршрут</button></div>
   </form>
 </section>
+{drafts_html}
 <section class="card">
   <h2>Мои последние маршруты</h2>
   <div class="run-list">{runs_html}</div>
@@ -2584,10 +2685,19 @@ def create_app(session_secret: str | None = None) -> FastAPI:
             return RedirectResponse("/login", status_code=303)
         suffix = Path(table.filename or "").suffix.lower()
         if suffix not in {".xlsx", ".csv", ".pdf"}:
-            return HTMLResponse(_home_page(user, "Поддерживаются только XLSX, CSV и PDF"), status_code=400)
+            return HTMLResponse(await run_in_threadpool(_home_page, user, "Поддерживаются только XLSX, CSV и PDF"), status_code=400)
         payload = await table.read(MAX_UPLOAD_BYTES + 1)
         if len(payload) > MAX_UPLOAD_BYTES:
-            return HTMLResponse(_home_page(user, f"Файл больше лимита {MAX_UPLOAD_BYTES // 1024 // 1024} МБ"), status_code=413)
+            return HTMLResponse(await run_in_threadpool(_home_page, user, f"Файл больше лимита {MAX_UPLOAD_BYTES // 1024 // 1024} МБ"), status_code=413)
+        if _drafts_enabled():
+            try:
+                run_id = await run_in_threadpool(
+                    drafts.create_draft, Config(), _user_runs_root(user), user, payload, suffix,
+                    table.filename or "", day, depart, end,
+                )
+            except Exception as exc:
+                return _draft_error(exc)
+            return RedirectResponse(f"/routes/{run_id}/draft", status_code=303)
         run_id = uuid4().hex[:12]
         with log_context(run_id=run_id):
             log_event("route.build.started", file_type=suffix, upload_bytes=len(payload))
@@ -2608,7 +2718,7 @@ def create_app(session_secret: str | None = None) -> FastAPI:
                     log_event("route.build.failed", level=40, exc_info=True)
                     shutil.rmtree(folder, ignore_errors=True)
                     message = "Не удалось прочитать PDF. Проверьте, что это маршрутный лист, или загрузите таблицу XLSX."
-                    return HTMLResponse(_home_page(user, f"{message}\nНомер ошибки: {request.state.request_id}"), status_code=400)
+                    return HTMLResponse(await run_in_threadpool(_home_page, user, f"{message}\nНомер ошибки: {request.state.request_id}"), status_code=400)
             args = SimpleNamespace(
                 xlsx=str(table_path), date=day, depart=depart, end=end,
                 output=str(folder), allow_low_confidence=bool(allow_low_confidence), quiet=True,
@@ -2633,9 +2743,52 @@ def create_app(session_secret: str | None = None) -> FastAPI:
                                     log_event("diagnostics.cleanup.failed", level=40, exc_info=True)
                     else:
                         shutil.rmtree(folder, ignore_errors=True)
-                return HTMLResponse(_home_page(user, f"{user_error(exc)}\nНомер ошибки: {request.state.request_id}"), status_code=400)
+                return HTMLResponse(await run_in_threadpool(_home_page, user, f"{user_error(exc)}\nНомер ошибки: {request.state.request_id}"), status_code=400)
             log_event("route.build.completed")
             return RedirectResponse(f"/routes/{run_id}", status_code=303)
+
+    @app.get("/routes/{run_id}/draft", response_class=HTMLResponse)
+    async def draft_view(request: Request, run_id: str):
+        user = _require_user(request)
+        if not user:
+            return RedirectResponse("/login", status_code=303)
+        if not _drafts_enabled():
+            return HTMLResponse("Черновик не найден", status_code=404)
+        folder = _find_run_folder(user, run_id)
+        if folder is None:
+            return HTMLResponse("Черновик не найден", status_code=404)
+        try:
+            state = await run_in_threadpool(drafts.read_draft, folder, user)
+        except Exception as exc:
+            return _draft_error(exc)
+        if state["state"] == "completed":
+            return RedirectResponse(f"/routes/{run_id}", status_code=303)
+        return HTMLResponse(_draft_page(user, run_id, state))
+
+    async def _draft_action(request, run_id, action):
+        user = _require_user(request)
+        if not user:
+            return HTMLResponse("Нужен вход", status_code=401)
+        if not _drafts_enabled():
+            return HTMLResponse("Черновик не найден", status_code=404)
+        folder = _find_run_folder(user, run_id)
+        if folder is None:
+            return HTMLResponse("Черновик не найден", status_code=404)
+        try:
+            with log_context(run_id=run_id):
+                state = await run_in_threadpool(action, Config(), folder, user)
+        except Exception as exc:
+            return _draft_error(exc)
+        target = f"/routes/{run_id}" if state["state"] == "completed" else f"/routes/{run_id}/draft"
+        return RedirectResponse(target, status_code=303)
+
+    @app.post("/routes/{run_id}/draft/geocode")
+    async def draft_geocode(request: Request, run_id: str):
+        return await _draft_action(request, run_id, drafts.geocode_draft)
+
+    @app.post("/routes/{run_id}/draft/finalize")
+    async def draft_finalize(request: Request, run_id: str):
+        return await _draft_action(request, run_id, drafts.finalize_draft)
 
     @app.get("/routes/{run_id}", response_class=HTMLResponse)
     async def route_view(request: Request, run_id: str):
@@ -2647,6 +2800,15 @@ def create_app(session_secret: str | None = None) -> FastAPI:
         folder = _find_run_folder(user, run_id)
         if folder is None:
             return HTMLResponse("Маршрут не найден", status_code=404)
+        if (folder / "draft.json").is_file():
+            try:
+                state = await run_in_threadpool(drafts.read_draft, folder, user)
+            except Exception as exc:
+                return _draft_error(exc)
+            if state["state"] != "completed":
+                if not _drafts_enabled():
+                    return HTMLResponse("Маршрут не найден", status_code=404)
+                return RedirectResponse(f"/routes/{run_id}/draft", status_code=303)
         try:
             meta, route = await run_in_threadpool(_read_route_snapshot, folder)
         except RouteRecoveryRequired:
