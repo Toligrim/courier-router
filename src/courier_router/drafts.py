@@ -15,6 +15,7 @@ import time
 from dataclasses import asdict
 from datetime import date
 from pathlib import Path
+from uuid import uuid4
 
 from . import cli
 from .diagnostics import (error_reason, log_event, reason_codes,
@@ -111,6 +112,8 @@ def _load(folder, owner, *, check_expiry=True):
             or state.get("owner") != owner or state.get("source_digest") != _digest(state["source"])
             or state.get("phase") not in ("parse", "geocode", "routing")
             or type(state.get("total")) is not int
+            or not isinstance(state.get("fingerprint"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", state["fingerprint"])
             or type(state.get("revision")) is not int or state["revision"] < 0
             or any(state.get(key) != meta.get(key) for key in ("date", "depart", "end"))
             or state.get("total") != len(state["source"]) or len(state["source"]) > MAX_STOPS
@@ -132,9 +135,10 @@ def read_draft(folder, owner):
         return _load(folder, owner)
 
 
-def _cleanup_and_count(root, owner):
+def _cleanup_and_count(root, owner, fingerprint):
     """Only this owner's incomplete, expired draft folders; never completed runs."""
     active = 0
+    existing = None
     for folder in root.iterdir():
         if folder.is_symlink() or not folder.is_dir():
             continue
@@ -151,6 +155,8 @@ def _cleanup_and_count(root, owner):
             with route_lock(folder):
                 state = _load(folder, owner, check_expiry=False)
                 if state["state"] == "completed":
+                    if state["fingerprint"] == fingerprint:
+                        existing = folder
                     continue
                 if time.time() >= state["expires_at"]:
                     # Do not delete unexpected published artifacts.
@@ -160,10 +166,12 @@ def _cleanup_and_count(root, owner):
                         shutil.rmtree(folder)
                 else:
                     active += 1
+                    if state["fingerprint"] == fingerprint:
+                        existing = folder
         except (DraftNotFound, DraftConflict, RouteRecoveryRequired, OSError, ValueError, KeyError, TypeError):
             # Preserve unknown/corrupt/recovery evidence and count against quota.
             active += 1
-    return active
+    return active, existing
 
 
 def create_draft(c, root: Path, owner: str, payload: bytes, suffix: str,
@@ -176,17 +184,24 @@ def create_draft(c, root: Path, owner: str, payload: bytes, suffix: str,
         raise DraftLimit("Draft upload too large")
     if suffix not in (".xlsx", ".csv", ".pdf"):
         raise ValueError("Invalid draft file type")
-    key = _digest([hashlib.sha256(payload).hexdigest(), suffix, day, depart, end])[:32]
+    fingerprint = _digest([hashlib.sha256(payload).hexdigest(), suffix, day, depart, end])
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    folder = root / key
     with route_lock(root / ".draft-create"):
-        active = _cleanup_and_count(root, owner)
+        active, existing = _cleanup_and_count(root, owner, fingerprint)
+        if existing is not None:
+            with route_lock(existing):
+                if existing.exists():
+                    _load(existing, owner)
+                    return existing.name
+        if active >= MAX_ACTIVE_DRAFTS:
+            raise DraftLimit("Too many active drafts")
+        # Never reuse an expired/deleted run identity: stale action forms must
+        # not target a replacement draft even for identical source bytes.
+        key = uuid4().hex
+        folder = root / key
         with route_lock(folder):
             if folder.exists():
-                _load(folder, owner)
-                return key
-            if active >= MAX_ACTIVE_DRAFTS:
-                raise DraftLimit("Too many active drafts")
+                raise DraftConflict("Run identity collision")
             # Atomic directory publication: a second upload cannot see a half import.
             with tempfile.TemporaryDirectory(prefix=".draft-init-", dir=root) as directory:
                 work = Path(directory) / "run"
@@ -200,6 +215,7 @@ def create_draft(c, root: Path, owner: str, payload: bytes, suffix: str,
                 })
                 now = time.time()
                 state = {"schema_version": SCHEMA_VERSION, "owner": owner,
+                         "fingerprint": fingerprint,
                          "created_at": now, "expires_at": now + TTL_SECONDS,
                          "state": "parsed", "phase": "geocode", "retryable": True, "revision": 0,
                          "reason_codes": [], "policy_stamp": _policy_stamp(c),
