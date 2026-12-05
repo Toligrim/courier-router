@@ -307,6 +307,9 @@ class Element:
     def inner_text(self, **kwargs):
         return self.text
 
+    def is_visible(self):
+        return True
+
     def get_attribute(self, name):
         return self.href
 
