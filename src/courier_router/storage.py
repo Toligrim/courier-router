@@ -27,6 +27,16 @@ CREATE TABLE IF NOT EXISTS address_aliases (
   note TEXT,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS personal_address_aliases (
+  owner TEXT NOT NULL,
+  alias TEXT NOT NULL,
+  lat REAL NOT NULL,
+  lon REAL NOT NULL,
+  normalized_address TEXT NOT NULL,
+  note TEXT,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY(owner, alias)
+);
 CREATE TABLE IF NOT EXISTS route_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -39,6 +49,7 @@ CREATE TABLE IF NOT EXISTS route_runs (
 
 class Storage:
     def __init__(self, path: str):
+        self.alias_owner: str | None = None
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.con = sqlite3.connect(self.path)
@@ -69,10 +80,17 @@ class Storage:
         )
 
     def get_alias(self, address: str, district: str = "") -> GeoPoint | None:
-        row = self.con.execute(
-            "SELECT lat,lon,normalized_address,note FROM address_aliases WHERE alias=?",
-            (self.key(address, district),),
-        ).fetchone()
+        key = self.key(address, district)
+        row = None
+        if self.alias_owner is not None:
+            row = self.con.execute(
+                "SELECT lat,lon,normalized_address,note FROM personal_address_aliases "
+                "WHERE owner=? AND alias=?", (self.alias_owner, key),
+            ).fetchone()
+        if row is None:
+            row = self.con.execute(
+                "SELECT lat,lon,normalized_address,note FROM address_aliases WHERE alias=?", (key,),
+            ).fetchone()
         if not row:
             return None
         return GeoPoint(
@@ -81,16 +99,36 @@ class Storage:
             provider_ref=None, raw={"note": row[3] or "", "_resolver": {"status": "alias"}},
         )
 
+    def stage_alias(self, address: str, district: str, lat: float, lon: float,
+                    normalized_address: str = "", note: str = "", *, scope: str) -> None:
+        """Write without committing; the edit publisher owns the transaction."""
+        key = self.key(address, district)
+        values = (key, lat, lon, normalized_address or address, note)
+        if scope == "personal" and self.alias_owner:
+            self.con.execute(
+                """INSERT INTO personal_address_aliases(owner,alias,lat,lon,normalized_address,note)
+                   VALUES(?,?,?,?,?,?)
+                   ON CONFLICT(owner,alias) DO UPDATE SET lat=excluded.lat, lon=excluded.lon,
+                   normalized_address=excluded.normalized_address, note=excluded.note,
+                   updated_at=CURRENT_TIMESTAMP""",
+                (self.alias_owner, *values),
+            )
+        elif scope == "global":
+            self.con.execute(
+                """INSERT INTO address_aliases(alias,lat,lon,normalized_address,note)
+                   VALUES(?,?,?,?,?)
+                   ON CONFLICT(alias) DO UPDATE SET lat=excluded.lat, lon=excluded.lon,
+                   normalized_address=excluded.normalized_address, note=excluded.note,
+                   updated_at=CURRENT_TIMESTAMP""",
+                values,
+            )
+        else:
+            raise ValueError("Invalid alias scope or owner")
+
     def put_alias(self, address: str, district: str, lat: float, lon: float,
                   normalized_address: str = "", note: str = "") -> None:
-        self.con.execute(
-            """INSERT INTO address_aliases(alias,lat,lon,normalized_address,note)
-               VALUES(?,?,?,?,?)
-               ON CONFLICT(alias) DO UPDATE SET lat=excluded.lat, lon=excluded.lon,
-               normalized_address=excluded.normalized_address, note=excluded.note,
-               updated_at=CURRENT_TIMESTAMP""",
-            (self.key(address, district), lat, lon, normalized_address or address, note),
-        )
+        # Existing trusted CLI operator interface retains global scope.
+        self.stage_alias(address, district, lat, lon, normalized_address, note, scope="global")
         self.con.commit()
 
     def delete_alias(self, address: str, district: str = "") -> int:

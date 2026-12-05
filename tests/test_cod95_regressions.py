@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import threading
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,7 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 
-from courier_router import cli, web, yandex_maps as ym
+from courier_router import cli, web, route_edit, yandex_maps as ym
 from courier_router.domain import GeoPoint
 from courier_router.geocode import YandexMapsGeocoder
 from courier_router.parsing import read_table
@@ -277,11 +278,12 @@ def edit_fixture(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "get_geocoder", lambda c: None)
     monkeypatch.setattr(cli, "depot", lambda c, g: GeoPoint(
         60.0, 30.0, "synthetic", "Учебная база", "verified", 1.0))
-    monkeypatch.setattr(cli, "render_map", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli, "render_map", lambda path, *args, **kwargs: path.write_bytes(b"synthetic png"))
     monkeypatch.setattr(web, "RUNS_ROOT", tmp_path / "runs")
     monkeypatch.setattr(web, "USERS_PATH", tmp_path / "users.json")
     monkeypatch.setenv("WEB_HTTPS_ONLY", "1")
     user, password = "cod95-test", "synthetic-test-password"
+    monkeypatch.setenv("WEB_ALIAS_ADMINS", user)
     web._save_users({user: web._hash_password(password)})
     run_id = "abcdef950001"
     folder = web._user_runs_root(user) / run_id
@@ -352,9 +354,12 @@ def edit_client(edit_fixture):
         yield client
 
 
-def _post_edit(client, f, lat=60.01, lon=30.01):
+def _post_edit(client, f, lat=60.01, lon=30.01, *, scope="global", version=None):
+    if version is None:
+        version = json.loads((f.folder / "route.json").read_text()).get("edit_version", 0)
     return client.post(f"/routes/{f.run_id}/edit",
-                       json={"order": [1], "deleted": [], "coords": {"1": [lat, lon]}})
+                       json={"order": [1], "deleted": [], "coords": {"1": [lat, lon]},
+                             "version": version, "pin_scope": scope})
 
 
 def _assert_worker_connections(tracking, expected_count):
@@ -414,7 +419,8 @@ def test_web_manual_coordinate_ors_failure_closes_and_can_retry(
     assert (f.folder / "route.json").read_bytes() == original
     assert not (f.folder / "route.original.json").exists()
     _assert_worker_connections(edit_connections, 1)
-    # Previously committed alias rollback is deliberately not part of COD-104.
+    with closing(Storage(f.cfg.db_path).con) as con:
+        assert con.execute("SELECT COUNT(*) FROM address_aliases").fetchone() == (0,)
     monkeypatch.setattr(cli, "get_router", lambda c: f.router)
     assert _post_edit(edit_client, f, 60.03, 30.03).status_code == 200
     _assert_worker_connections(edit_connections, 2)
@@ -507,8 +513,6 @@ def test_web_manual_coordinate_requires_owner_before_opening_sqlite(
     assert (f.folder / "route.json").read_bytes() == original
 
 
-@pytest.mark.xfail(strict=True, raises=KnownV1Gap,
-                   reason="COD-105: V1 alias write precedes failed recomputation")
 def test_failed_manual_recompute_is_atomic(edit_fixture, monkeypatch):
     f = edit_fixture
     original = (f.folder / "route.json").read_bytes()
@@ -523,13 +527,298 @@ def test_failed_manual_recompute_is_atomic(edit_fixture, monkeypatch):
     try:
         db.put_alias(control, f.district, 60.02, 30.02)
         with pytest.raises(RuntimeError, match="synthetic routing failure"):
-            cli.recompute_route(f.cfg, f.folder, [1], set(), {1: (60.01, 30.01)}, db)
+            cli.recompute_route(f.cfg, f.folder, [1], set(), {1: (60.01, 30.01)}, db,
+                                pin_scope="global")
         assert (f.folder / "route.json").read_bytes() == original
         assert not (f.folder / "route.original.json").exists()
         assert db.get_alias(control, f.district).lat == 60.02
         alias = db.get_alias(f.raw, f.district)
-        if alias is not None and (alias.lat, alias.lon) == (60.01, 30.01):
-            raise KnownV1Gap("failed recompute persisted new alias")
         assert alias is None
     finally:
         db.con.close()
+
+
+def _run_bytes(folder):
+    assert not list(folder.glob(".edit-*"))
+    return {path.name: path.read_bytes() for path in folder.iterdir() if path.is_file()}
+
+
+def _add_second_stop(f):
+    route = json.loads((f.folder / "route.json").read_text())
+    stop = dict(route["visits"][0]["stop"], source_row=2, order_no=950002,
+                address_raw="Учебная улица, д 14", address_normalized="Учебная улица, д 14")
+    route["visits"].append({"stop": stop})
+    (f.folder / "route.json").write_text(json.dumps(route), encoding="utf-8")
+    (f.folder / "itinerary.txt").write_text("original itinerary", encoding="utf-8")
+    (f.folder / "route.png").write_bytes(b"original image")
+
+
+def test_cod105_default_edit_does_not_open_db(edit_fixture, edit_client):
+    f = edit_fixture
+    response = edit_client.post(f"/routes/{f.run_id}/edit", json={
+        "order": [1], "deleted": [], "coords": {"1": [60.01, 30.01]}, "version": 0,
+    })
+    assert response.status_code == 200
+    assert not Path(f.cfg.db_path).exists()
+    route = json.loads((f.folder / "route.json").read_text())
+    assert route["visits"][0]["stop"]["lat"] == 60.01
+    assert route["edit_version"] == 1
+
+
+def test_cod105_personal_pins_do_not_leak_into_global_cache(edit_fixture, edit_client, monkeypatch):
+    f = edit_fixture
+    monkeypatch.delenv("WEB_ALIAS_ADMINS", raising=False)
+    with closing(Storage(f.cfg.db_path).con) as con:
+        # Seed shared provider data and a trusted global alias for the same key.
+        key = Storage.key(f.raw, f.district)
+        con.execute("INSERT INTO geocode_cache(cache_key,provider,lat,lon,normalized_address,precision,confidence,raw_json) "
+                    "VALUES(?,?,?,?,?,?,?,?)", (key, "synthetic", 60.04, 30.04, f.raw, "house", .95, "{}"))
+        con.execute("INSERT INTO address_aliases(alias,lat,lon,normalized_address,note) VALUES(?,?,?,?,?)",
+                    (key, 60.05, 30.05, f.raw, "control"))
+        con.commit()
+    assert _post_edit(edit_client, f, scope="personal").status_code == 200
+    assert _post_edit(edit_client, f, scope="global").status_code == 403
+    db = Storage(f.cfg.db_path)
+    try:
+        # Exercise the actual planning geocoder path, not only direct SQL.
+        class NoProvider:
+            def geocode(self, *args):
+                pytest.fail("personal or global pin must win before provider")
+        config = SimpleNamespace(geocoder="synthetic", llm_provider="none")
+        db.alias_owner = f.user
+        first = cli.geocode_stops(config, [_stop(f.raw, f.district)], db, geocoder=NoProvider())
+        assert first[0]["lat"] == 60.01 and first[0]["source"] == "alias"
+        db.alias_owner = "other-user"
+        second = cli.geocode_stops(config, [_stop(f.raw, f.district)], db, geocoder=NoProvider())
+        assert second[0]["lat"] == 60.05 and second[0]["source"] == "alias"
+        db.alias_owner = None
+        assert db.get_alias(f.raw, f.district).lat == 60.05
+        assert db.get_geocode(f.raw, f.district).lat == 60.04
+        assert db.con.execute("SELECT COUNT(*) FROM personal_address_aliases").fetchone() == (1,)
+    finally:
+        db.con.close()
+    # Reset is not revocation of a separate explicit personal pin.
+    assert edit_client.post(f"/routes/{f.run_id}/reset", data={"version": "1"},
+                            follow_redirects=False).status_code == 303
+    db = Storage(f.cfg.db_path)
+    try:
+        db.alias_owner = f.user
+        assert db.get_alias(f.raw, f.district).lat == 60.01
+    finally:
+        db.con.close()
+
+
+@pytest.mark.parametrize("changes", [
+    {"order": [1, 1]}, {"order": [1, 99]}, {"order": [99]},
+    {"deleted": [99]}, {"deleted": [1]}, {"deleted": [2, 2]},
+    {"coords": {"99": [60.01, 30.01]}}, {"coords": {"01": [60.01, 30.01]}},
+    {"coords": {"1": [60.01, 30.01], "01": [60.02, 30.02]}},
+    {"order": [True]}, {"order": [1.0]}, {"order": ["1"]},
+    {"version": True}, {"version": None}, {"pin_scope": "unknown"},
+    {"pin_scope": "global", "coords": {}}, {"owner": "other-user"},
+])
+def test_cod105_invalid_edit_rejected_without_side_effects(edit_fixture, edit_client, monkeypatch, changes):
+    f = edit_fixture
+    before = _run_bytes(f.folder)
+    monkeypatch.setattr(cli, "get_router", lambda c: pytest.fail("invalid edit reached router"))
+    payload = {"order": [1], "deleted": [], "coords": {}, "version": 0}
+    payload.update(changes)
+    assert edit_client.post(f"/routes/{f.run_id}/edit", json=payload).status_code == 400
+    assert _run_bytes(f.folder) == before
+    assert not Path(f.cfg.db_path).exists()
+
+
+def test_cod105_stale_edit_and_reset_rejected(edit_fixture, edit_client):
+    f = edit_fixture
+    assert _post_edit(edit_client, f, scope="route", version=0).status_code == 200
+    before = _run_bytes(f.folder)
+    assert _post_edit(edit_client, f, scope="route", version=0).status_code == 409
+    assert edit_client.post(f"/routes/{f.run_id}/reset", data={"version": "0"}).status_code == 409
+    assert _run_bytes(f.folder) == before
+
+
+@pytest.mark.parametrize("failure", ["geometry", "render", "publish", "commit"])
+def test_cod105_failure_preserves_every_artifact_and_existing_pin(
+        edit_fixture, edit_client, monkeypatch, failure):
+    f = edit_fixture
+    _add_second_stop(f)
+    db = Storage(f.cfg.db_path)
+    try:
+        db.put_alias(f.raw, f.district, 60.03, 30.03)
+    finally:
+        db.con.close()
+    before = _run_bytes(f.folder)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("synthetic failure")
+
+    if failure == "geometry":
+        monkeypatch.setattr(f.router, "geometry", fail)
+    elif failure == "render":
+        def partial(path, *args, **kwargs):
+            path.write_bytes(b"partial image")
+            fail()
+        monkeypatch.setattr(cli, "render_map", partial)
+    elif failure == "publish":
+        replace = route_edit.os.replace
+        def fail_once(source, target):
+            if Path(target) == f.folder / "route.json" and ".edit-stage-" in str(source):
+                fail()
+            return replace(source, target)
+        monkeypatch.setattr(route_edit.os, "replace", fail_once)
+    else:
+        connect = sqlite3.connect
+        class FailedCommit(sqlite3.Connection):
+            def commit(self):
+                raise sqlite3.OperationalError("synthetic commit failure")
+        def failing_connect(path, *args, **kwargs):
+            if Path(path) == Path(f.cfg.db_path):
+                kwargs["factory"] = FailedCommit
+            return connect(path, *args, **kwargs)
+        monkeypatch.setattr(sqlite3, "connect", failing_connect)
+
+    response = edit_client.post(f"/routes/{f.run_id}/edit", json={
+        "order": [2, 1], "deleted": [], "coords": {"1": [60.01, 30.01]},
+        "version": 0, "pin_scope": "global",
+    })
+    assert response.status_code == 400
+    assert _run_bytes(f.folder) == before
+    with closing(sqlite3.connect(f.cfg.db_path)) as con:
+        assert con.execute("SELECT lat,lon FROM address_aliases").fetchall() == [(60.03, 30.03)]
+
+
+def test_cod105_reset_preserves_done_even_for_removed_stop(edit_fixture, edit_client):
+    f = edit_fixture
+    _add_second_stop(f)
+    assert edit_client.post(f"/routes/{f.run_id}/done", json={"row": 1, "done": True}).status_code == 200
+    assert edit_client.post(f"/routes/{f.run_id}/edit", json={
+        "order": [2], "deleted": [1], "coords": {}, "version": 0,
+    }).status_code == 200
+    assert edit_client.post(f"/routes/{f.run_id}/done", json={"row": 2, "done": True}).status_code == 200
+    assert edit_client.post(f"/routes/{f.run_id}/reset", data={"version": "1"},
+                            follow_redirects=False).status_code == 303
+    restored = json.loads((f.folder / "route.json").read_text())
+    assert restored["edit_version"] == 2 and not restored.get("manually_edited")
+    assert [v["stop"]["source_row"] for v in restored["visits"]] == [1, 2]
+    assert all(v["stop"]["done"] for v in restored["visits"])
+    assert (f.folder / "itinerary.txt").read_text() == "original itinerary"
+    assert (f.folder / "route.png").read_bytes() == b"original image"
+    assert not list(f.folder.glob("*.original.*"))
+
+
+def test_cod105_concurrent_edit_done_and_stale_edit(edit_fixture, monkeypatch):
+    f = edit_fixture
+    _add_second_stop(f)
+    entered, release, done_started = threading.Event(), threading.Event(), threading.Event()
+    matrix = f.router.matrix
+
+    def blocked_matrix(coords):
+        entered.set()
+        assert release.wait(5)
+        return matrix(coords)
+
+    def set_done():
+        done_started.set()
+        return route_edit.mark_done(f.folder, 1, True)
+
+    monkeypatch.setattr(f.router, "matrix", blocked_matrix)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        edit = pool.submit(cli.recompute_route, f.cfg, f.folder, [2, 1], set(), {},
+                           expected_version=0)
+        try:
+            assert entered.wait(5)
+            done = pool.submit(set_done)
+            assert done_started.wait(5)
+            stale = pool.submit(cli.recompute_route, f.cfg, f.folder, [1, 2], set(), {},
+                                expected_version=0)
+        finally:
+            release.set()
+        assert edit.result(timeout=5)["edit_version"] == 1
+        assert done.result(timeout=5) is True
+        with pytest.raises(route_edit.StaleRoute):
+            stale.result(timeout=5)
+    route = json.loads((f.folder / "route.json").read_text())
+    assert route["edit_version"] == 1
+    assert [v["stop"]["source_row"] for v in route["visits"]] == [2, 1]
+    assert route["visits"][1]["stop"]["done"] is True
+
+
+def test_cod105_two_users_have_independent_personal_pins(edit_fixture, edit_client, monkeypatch):
+    f = edit_fixture
+    monkeypatch.delenv("WEB_ALIAS_ADMINS", raising=False)
+    other = "cod105-other"
+    users = web._load_users()
+    users[other] = web._hash_password("synthetic-other-password")
+    web._save_users(users)
+    other_folder = web._user_runs_root(other) / f.run_id
+    other_folder.mkdir(parents=True)
+    (other_folder / "meta.json").write_text(json.dumps({
+        "uploaded_by": other, "depart": "10:00", "end": "depot",
+    }), encoding="utf-8")
+    (other_folder / "route.json").write_bytes((f.folder / "route.json").read_bytes())
+    original_other = (other_folder / "route.json").read_bytes()
+    assert _post_edit(edit_client, f, scope="personal").status_code == 200
+    assert (other_folder / "route.json").read_bytes() == original_other
+    with TestClient(web.create_app("synthetic-secret"), base_url="https://testserver") as client:
+        assert client.post("/login", data={"username": other, "password": "synthetic-other-password"},
+                           follow_redirects=False).status_code == 303
+        assert client.post(f"/routes/{f.run_id}/edit", json={
+            "order": [1], "deleted": [], "coords": {"1": [60.02, 30.02]},
+            "version": 0, "pin_scope": "personal",
+        }).status_code == 200
+    db = Storage(f.cfg.db_path)
+    try:
+        assert db.get_alias(f.raw, f.district) is None
+        db.alias_owner = f.user
+        assert db.get_alias(f.raw, f.district).lat == 60.01
+        db.alias_owner = other
+        assert db.get_alias(f.raw, f.district).lat == 60.02
+        assert db.get_geocode(f.raw, f.district) is None
+        assert db.con.execute("SELECT COUNT(*) FROM address_aliases").fetchone() == (0,)
+    finally:
+        db.con.close()
+    assert json.loads((f.folder / "route.json").read_text())["visits"][0]["stop"]["lat"] == 60.01
+    assert json.loads((other_folder / "route.json").read_text())["visits"][0]["stop"]["lat"] == 60.02
+
+
+def test_cod105_duplicate_json_key_rejected(edit_fixture, edit_client):
+    f = edit_fixture
+    before = _run_bytes(f.folder)
+    response = edit_client.post(f"/routes/{f.run_id}/edit", content=(
+        '{"order":[1],"deleted":[],"coords":{"1":[60.01,30.01],"1":[60.02,30.02]},"version":0}'
+    ), headers={"Content-Type": "application/json"})
+    assert response.status_code == 400
+    assert _run_bytes(f.folder) == before
+
+
+def test_cod105_interrupted_publication_fails_closed(edit_fixture, edit_client):
+    f = edit_fixture
+    recovery = f.folder / ".edit-rollback-synthetic"
+    recovery.mkdir()
+    original = (f.folder / "route.json").read_bytes()
+    (recovery / "route.json").write_bytes(original)
+    assert edit_client.get(f"/routes/{f.run_id}").status_code == 503
+    assert edit_client.get(f"/routes/{f.run_id}/itinerary").status_code == 503
+    assert _post_edit(edit_client, f, scope="route").status_code == 503
+    assert edit_client.post(f"/routes/{f.run_id}/done", json={"row": 1, "done": True}).status_code == 503
+    assert edit_client.post(f"/routes/{f.run_id}/reset", data={"version": "0"}).status_code == 503
+    assert edit_client.post(f"/routes/{f.run_id}/delete").status_code == 503
+    assert (recovery / "route.json").read_bytes() == original
+    assert (f.folder / "route.json").read_bytes() == original
+
+
+def test_cod105_reset_publish_failure_preserves_edited_route(edit_fixture, edit_client, monkeypatch):
+    f = edit_fixture
+    _add_second_stop(f)
+    assert edit_client.post(f"/routes/{f.run_id}/edit", json={
+        "order": [2, 1], "deleted": [], "coords": {}, "version": 0,
+    }).status_code == 200
+    before = _run_bytes(f.folder)
+    replace = route_edit.os.replace
+    def fail(source, target):
+        if Path(target) == f.folder / "route.json" and ".edit-stage-" in str(source):
+            raise OSError("synthetic reset failure")
+        return replace(source, target)
+    monkeypatch.setattr(route_edit.os, "replace", fail)
+    assert edit_client.post(f"/routes/{f.run_id}/reset", data={"version": "1"}).status_code == 400
+    assert _run_bytes(f.folder) == before

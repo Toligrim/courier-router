@@ -6,6 +6,7 @@ import pytest
 from courier_router import cli
 from courier_router.domain import Operation, Payment, Stop, TimeWindow
 from courier_router.optimizer import sequence_route
+from courier_router.storage import Storage
 
 
 def _stop(row, win=None, svc=10):
@@ -58,7 +59,7 @@ def run_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "get_geocoder", lambda c: None)
     monkeypatch.setattr(cli, "depot", lambda c, g: SimpleNamespace(
         lat=59.85, lon=30.32, normalized_address="ул Костюшко, д 2"))
-    monkeypatch.setattr(cli, "render_map", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "render_map", lambda path, *a, **k: path.write_bytes(b"synthetic png"))
 
     folder = tmp_path / "run"
     folder.mkdir()
@@ -113,7 +114,7 @@ def test_recompute_route_reorders_and_deletes(run_folder):
     assert [v["stop"]["source_row"] for v in original["visits"]] == [1, 2, 3]
 
 
-def test_recompute_route_applies_and_pins_manual_coordinate(run_folder):
+def test_recompute_route_applies_coordinate_without_default_pin(run_folder):
     store = _StubStore()
     cli.recompute_route(cli.Config(), run_folder, order_rows=[1, 2, 3],
                         deleted_rows=set(), coord_overrides={2: (59.775504, 30.077392)},
@@ -122,7 +123,7 @@ def test_recompute_route_applies_and_pins_manual_coordinate(run_folder):
     moved = next(v["stop"] for v in route["visits"] if v["stop"]["source_row"] == 2)
     assert moved["lat"] == pytest.approx(59.775504)
     assert moved["lon"] == pytest.approx(30.077392)
-    assert ("ул Тестовая, д 2", "Невский") in store.aliases
+    assert store.aliases == {}
 
 
 def test_recompute_route_preserves_done_flags_across_reorder(run_folder):
@@ -161,3 +162,13 @@ def test_invalid_manual_coordinate_rejected_before_alias_or_router(run_folder, m
                             coord_overrides={1: (60, 30), 2: bad}, store=store)
     assert store.aliases == {}
     assert (run_folder / "route.json").read_bytes() == before
+
+
+def test_recompute_explicit_global_pin(run_folder, tmp_path):
+    store = Storage(str(tmp_path / "global.sqlite"))
+    try:
+        cli.recompute_route(cli.Config(), run_folder, [1, 2, 3], set(),
+                            {2: (59.775504, 30.077392)}, store, pin_scope="global")
+        assert store.get_alias("ул Тестовая, д 2", "Невский").lat == pytest.approx(59.775504)
+    finally:
+        store.con.close()

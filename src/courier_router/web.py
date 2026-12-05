@@ -24,6 +24,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from .cli import cmd_plan, recompute_route, restore_route
 from .config import Config
 from .route_policy import RoutePolicy
+from .route_edit import RouteRecoveryRequired, StaleRoute, route_lock, route_version, mark_done
 from .geocode import strip_apartment
 from .parsing import normalize_phone, phone_dial_digits
 from .pdf_converter import convert_pdf_to_xlsx
@@ -1745,7 +1746,7 @@ EDIT_JS = """<script>
     fetch('/routes/' + encodeURIComponent(runId) + '/edit', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload),
+      body: JSON.stringify({...payload, version: Number(root.dataset.editVersion)}),
     }).then((r) => (r.ok ? r.json() : r.text().then((t) => Promise.reject(t))))
       .then(() => location.reload())
       .catch((err) => {
@@ -1855,7 +1856,9 @@ EDIT_JS = """<script>
       const hint = card.querySelector('[data-coord-hint]');
       const pair = parseLatLon(card.querySelector('[data-coord-input]').value);
       if (!pair) { if (hint) hint.textContent = 'Формат: 59.775504, 30.077392'; return; }
-      applyEdit({order: currentOrder(), deleted: [], coords: {[card.dataset.row]: pair}});
+      const scope = card.querySelector('[data-pin-scope]').value;
+      if (scope === 'global' && !confirm('Закрепить эту координату для всех пользователей?')) return;
+      applyEdit({order: currentOrder(), deleted: [], coords: {[card.dataset.row]: pair}, pin_scope: scope});
     } else if (btn.dataset.edit === 'remove') {
       if (cards().length <= 1) { alert('Это последняя точка — убрать нельзя.'); return; }
       if (!confirm('Убрать эту точку из маршрута?')) return;
@@ -1970,6 +1973,59 @@ def _require_user(request: Request) -> str | None:
     return str(user) if user else None
 
 
+def _alias_admin(user: str) -> bool:
+    # Configured by the server operator, never from a session/request role.
+    admins = {name.strip() for name in os.getenv("WEB_ALIAS_ADMINS", "").split(",") if name.strip()}
+    return user in admins
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _row_id(value):
+    if type(value) is not int or value <= 0:
+        raise ValueError("Invalid stop row")
+    return value
+
+
+def _edit_payload(body, c):
+    if not isinstance(body, dict) or set(body) - {"order", "deleted", "coords", "version", "pin_scope"}:
+        raise ValueError("Invalid edit fields")
+    version = body.get("version")
+    if type(version) is not int or version < 0:
+        raise ValueError("Missing or invalid edit version")
+    order, deleted = body.get("order"), body.get("deleted", [])
+    if not isinstance(order, list) or not order or not isinstance(deleted, list):
+        raise ValueError("Invalid order/deletion")
+    order = [_row_id(row) for row in order]
+    deleted = [_row_id(row) for row in deleted]
+    if len(set(order)) != len(order) or len(set(deleted)) != len(deleted):
+        raise ValueError("Duplicate stop row")
+    raw_coords = body.get("coords", {})
+    if not isinstance(raw_coords, dict):
+        raise ValueError("Invalid coordinates")
+    policy = RoutePolicy.from_config(c)
+    coords = {}
+    for key, pair in raw_coords.items():
+        row = _row_id(int(key))
+        if str(row) != key or not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError("Invalid coordinate identity")
+        lat, lon = pair
+        if policy.coordinate_reason(lat, lon):
+            raise ValueError("Invalid coordinate or region")
+        coords[row] = (lat, lon)
+    scope = body.get("pin_scope", "route")
+    if scope not in ("route", "personal", "global") or scope != "route" and not coords:
+        raise ValueError("Invalid pin scope")
+    return order, set(deleted), coords, scope, version
+
+
 def _user_runs_root(user: str) -> Path:
     """Stable filesystem namespace for one account without putting usernames in paths."""
     user_key = hashlib.sha256(user.encode("utf-8")).hexdigest()[:32]
@@ -2044,7 +2100,8 @@ def _list_runs(user: str) -> list[dict]:
         if not route_path.exists():
             return
         try:
-            route = json.loads(route_path.read_text(encoding="utf-8"))
+            with route_lock(folder):
+                route = json.loads(route_path.read_text(encoding="utf-8"))
             summary = route.get("summary", {})
             visits = route.get("visits", [])
             review_count = sum(
@@ -2059,6 +2116,8 @@ def _list_runs(user: str) -> list[dict]:
                 "review_count": review_count,
                 "mtime": folder.stat().st_mtime,
             })
+        except RouteRecoveryRequired:
+            log_event("route.recovery.required", level=40)
         except (OSError, ValueError, TypeError):
             return
 
@@ -2204,6 +2263,8 @@ def _route_page(user: str, run_id: str, meta: dict, route: dict) -> str:
     done_count = sum(1 for visit in visits if visit.get("stop", {}).get("done"))
     stops_html = ""
     total_stops = len(visits)
+    version = route_version(route)
+    global_option = '<option value="global">Глобально для всех</option>' if _alias_admin(user) else ""
 
     for visit in visits:
         stop = visit["stop"]
@@ -2294,6 +2355,13 @@ def _route_page(user: str, run_id: str, meta: dict, route: dict) -> str:
       <label>Координата с Яндекс.Карт (широта, долгота)
         <input type="text" inputmode="decimal" data-coord-input placeholder="{lat_v}, {lon_v}">
       </label>
+      <label>Область сохранения
+        <select data-pin-scope>
+          <option value="route">Только этот маршрут</option>
+          <option value="personal">Личное закрепление для будущих маршрутов</option>
+          {global_option}
+        </select>
+      </label>
       <div class="edit-row">
         <button type="button" class="btn secondary tiny" data-edit="coord-drag">Перетащить на карте</button>
         <a class="btn secondary tiny" href="{ya_point}" target="_blank" rel="noopener">Открыть в Яндексе</a>
@@ -2341,7 +2409,8 @@ def _route_page(user: str, run_id: str, meta: dict, route: dict) -> str:
     )
     manually_edited = bool(route.get("manually_edited"))
     reset_menu = (
-        f'<form method="post" action="/routes/{run_id}/reset" onsubmit="return confirm(\'Вернуть маршрут к автоматическому расчёту?\')">'
+        f'<form method="post" action="/routes/{run_id}/reset" onsubmit="return confirm(\'Вернуть исходный маршрут? Отметки выполнения и явно сохранённые закрепления останутся.\')">'
+        f'<input type="hidden" name="version" value="{version}">'
         '<button class="menu-item" type="submit">↩ Сбросить ручные правки</button></form>'
         if manually_edited else ""
     )
@@ -2364,7 +2433,7 @@ def _route_page(user: str, run_id: str, meta: dict, route: dict) -> str:
 
     head = '<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"><script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>'
     end_mode_attr = html.escape(meta.get("end", "depot"), quote=True)
-    body = f"""<div class="{route_class}" data-route-view="list" data-run-id="{html.escape(run_id, quote=True)}" data-end-mode="{end_mode_attr}">
+    body = f"""<div class="{route_class}" data-route-view="list" data-run-id="{html.escape(run_id, quote=True)}" data-end-mode="{end_mode_attr}" data-edit-version="{version}">
 <section class="card">
   <div class="summary-head">
     <div>
@@ -2408,17 +2477,38 @@ def _route_page(user: str, run_id: str, meta: dict, route: dict) -> str:
 
 
 def _recompute_route_in_worker(c: Config, folder: Path, order_rows: list[int],
-                               deleted_rows: set[int],
-                               coord_overrides: dict[int, tuple[float, float]]) -> dict:
-    """Own the SQLite connection entirely inside the synchronous worker."""
+                               deleted_rows: set[int], coord_overrides: dict[int, tuple[float, float]],
+                               user: str, scope: str, version: int) -> dict:
+    # Run-local changes do not access the shared DB at all. Pins own their
+    # SQLite connection entirely in this worker.
+    if scope == "route":
+        return recompute_route(c, folder, order_rows, deleted_rows, coord_overrides,
+                               expected_version=version)
     store = Storage(c.db_path)
     try:
-        # Roll back any pending transaction on failure. Existing explicit commits
-        # (including aliases) retain their V1 semantics until COD-105.
-        with store.con:
-            return recompute_route(c, folder, order_rows, deleted_rows, coord_overrides, store)
+        store.alias_owner = user
+        return recompute_route(c, folder, order_rows, deleted_rows, coord_overrides, store,
+                               pin_scope=scope, expected_version=version)
     finally:
         store.con.close()
+
+
+def _read_route_snapshot(folder: Path):
+    with route_lock(folder):
+        meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+        route = json.loads((folder / "route.json").read_text(encoding="utf-8"))
+        return meta, route
+
+
+def _read_itinerary(folder: Path):
+    with route_lock(folder):
+        return (folder / "itinerary.txt").read_text(encoding="utf-8")
+
+
+def _delete_owned_route(folder: Path, user: str):
+    with route_lock(folder):
+        if _owned_meta(folder, user) is not None:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def create_app(session_secret: str | None = None) -> FastAPI:
@@ -2478,7 +2568,7 @@ def create_app(session_secret: str | None = None) -> FastAPI:
         user = _require_user(request)
         if not user:
             return RedirectResponse("/login", status_code=303)
-        return HTMLResponse(_home_page(user))
+        return HTMLResponse(await run_in_threadpool(_home_page, user))
 
     @app.post("/routes", response_class=HTMLResponse)
     async def build_route(
@@ -2522,6 +2612,7 @@ def create_app(session_secret: str | None = None) -> FastAPI:
             args = SimpleNamespace(
                 xlsx=str(table_path), date=day, depart=depart, end=end,
                 output=str(folder), allow_low_confidence=bool(allow_low_confidence), quiet=True,
+                alias_owner=user,
             )
             try:
                 await run_in_threadpool(cmd_plan, args)
@@ -2557,8 +2648,10 @@ def create_app(session_secret: str | None = None) -> FastAPI:
         if folder is None:
             return HTMLResponse("Маршрут не найден", status_code=404)
         try:
-            meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
-            route = json.loads((folder / "route.json").read_text(encoding="utf-8"))
+            meta, route = await run_in_threadpool(_read_route_snapshot, folder)
+        except RouteRecoveryRequired:
+            log_event("route.recovery.required", level=40, run_id=run_id)
+            return HTMLResponse("Маршрут требует восстановления. Обратитесь к администратору.", status_code=503)
         except (OSError, ValueError, TypeError):
             return HTMLResponse("Маршрут не найден", status_code=404)
         return HTMLResponse(_route_page(user, run_id, meta, route))
@@ -2571,7 +2664,11 @@ def create_app(session_secret: str | None = None) -> FastAPI:
         if run_id.isalnum():
             folder = _find_run_folder(user, run_id)   # уже проверяет владельца по meta.uploaded_by
             if folder is not None:
-                shutil.rmtree(folder, ignore_errors=True)
+                try:
+                    await run_in_threadpool(_delete_owned_route, folder, user)
+                except RouteRecoveryRequired:
+                    log_event("route.recovery.required", level=40, run_id=run_id)
+                    return HTMLResponse("Маршрут требует восстановления.", status_code=503)
         return RedirectResponse("/", status_code=303)
 
     @app.post("/routes/{run_id}/edit")
@@ -2584,35 +2681,26 @@ def create_app(session_secret: str | None = None) -> FastAPI:
         folder = _find_run_folder(user, run_id)
         if folder is None:
             return HTMLResponse("Маршрут не найден", status_code=404)
-        try:
-            body = await request.json()
-        except Exception:
-            return HTMLResponse("Некорректный запрос", status_code=400)
-
         c = Config()
         try:
-            policy = RoutePolicy.from_config(c)
-            order_rows = [int(x) for x in (body.get("order") or [])]
-            deleted_rows = {int(x) for x in (body.get("deleted") or [])}
-            coord_overrides: dict[int, tuple[float, float]] = {}
-            for row, pair in (body.get("coords") or {}).items():
-                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-                    raise ValueError("invalid coordinate pair")
-                lat, lon = pair
-                if policy.coordinate_reason(lat, lon):
-                    return HTMLResponse("Недопустимая координата или точка вне региона", status_code=400)
-                coord_overrides[int(row)] = (lat, lon)
-        except (TypeError, ValueError, IndexError, AttributeError):
+            body = json.loads(await request.body(), object_pairs_hook=_unique_json_object)
+            order_rows, deleted_rows, coord_overrides, scope, version = _edit_payload(body, c)
+        except (TypeError, ValueError, IndexError, AttributeError, OverflowError):
             return HTMLResponse("Некорректные данные правки", status_code=400)
-
-        if not order_rows:
-            return HTMLResponse("Пустой порядок точек", status_code=400)
+        if scope == "global" and not _alias_admin(user):
+            return HTMLResponse("Нет права на глобальное закрепление", status_code=403)
 
         try:
             await run_in_threadpool(
-                _recompute_route_in_worker, c, folder, order_rows, deleted_rows, coord_overrides
+                _recompute_route_in_worker, c, folder, order_rows, deleted_rows, coord_overrides,
+                user, scope, version,
             )
-        except Exception as exc:  # noqa: BLE001
+        except StaleRoute:
+            return HTMLResponse("Маршрут изменился. Обновите страницу.", status_code=409)
+        except RouteRecoveryRequired:
+            log_event("route.recovery.required", level=40, run_id=run_id)
+            return HTMLResponse("Маршрут требует восстановления.", status_code=503)
+        except Exception as exc:
             log_event("route.edit.failed", level=40, exc_info=True, run_id=run_id)
             return HTMLResponse(html.escape(f"{user_error(exc)} Номер ошибки: {request.state.request_id}"), status_code=400)
         return {"ok": True}
@@ -2630,24 +2718,25 @@ def create_app(session_secret: str | None = None) -> FastAPI:
         if folder is None:
             return HTMLResponse("Маршрут не найден", status_code=404)
         try:
-            body = await request.json()
-            row = int(body.get("row"))
-            done = bool(body.get("done"))
+            body = json.loads(await request.body(), object_pairs_hook=_unique_json_object)
+            row = _row_id(body.get("row"))
+            done = body.get("done")
+            if type(done) is not bool:
+                raise ValueError("Invalid done flag")
         except (TypeError, ValueError, AttributeError):
             return HTMLResponse("Некорректный запрос", status_code=400)
         try:
-            route = json.loads((folder / "route.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            found = await run_in_threadpool(mark_done, folder, row, done)
+        except RouteRecoveryRequired:
+            log_event("route.recovery.required", level=40, run_id=run_id)
+            return HTMLResponse("Маршрут требует восстановления.", status_code=503)
+        except FileNotFoundError:
             return HTMLResponse("Маршрут не найден", status_code=404)
-        found = False
-        for visit in route.get("visits", []):
-            if int(visit.get("stop", {}).get("source_row") or -1) == row:
-                visit["stop"]["done"] = done
-                found = True
-                break
+        except Exception as exc:
+            log_event("route.done.failed", level=40, exc_info=True, run_id=run_id)
+            return HTMLResponse(html.escape(user_error(exc)), status_code=400)
         if not found:
             return HTMLResponse("Точка не найдена", status_code=404)
-        (folder / "route.json").write_text(json.dumps(route, ensure_ascii=False, indent=2), encoding="utf-8")
         return {"ok": True, "done": done}
 
     @app.post("/routes/{run_id}/reset")
@@ -2655,10 +2744,26 @@ def create_app(session_secret: str | None = None) -> FastAPI:
         user = _require_user(request)
         if not user:
             return RedirectResponse("/login", status_code=303)
-        if run_id.isalnum():
-            folder = _find_run_folder(user, run_id)
-            if folder is not None:
-                restore_route(folder)
+        folder = _find_run_folder(user, run_id)
+        if folder is None:
+            return HTMLResponse("Маршрут не найден", status_code=404)
+        try:
+            version_text = (await request.form()).get("version")
+            version = int(version_text)
+            if version < 0 or str(version) != version_text:
+                raise ValueError("Invalid reset version")
+        except (ValueError, TypeError):
+            return HTMLResponse("Некорректная версия маршрута", status_code=400)
+        try:
+            await run_in_threadpool(restore_route, folder, expected_version=version)
+        except StaleRoute:
+            return HTMLResponse("Маршрут изменился. Обновите страницу.", status_code=409)
+        except RouteRecoveryRequired:
+            log_event("route.recovery.required", level=40, run_id=run_id)
+            return HTMLResponse("Маршрут требует восстановления.", status_code=503)
+        except Exception as exc:
+            log_event("route.reset.failed", level=40, exc_info=True, run_id=run_id)
+            return HTMLResponse(html.escape(user_error(exc)), status_code=400)
         return RedirectResponse(f"/routes/{run_id}", status_code=303)
 
     @app.get("/routes/{run_id}/itinerary", response_class=HTMLResponse)
@@ -2671,10 +2776,13 @@ def create_app(session_secret: str | None = None) -> FastAPI:
         folder = _find_run_folder(user, run_id)
         if folder is None:
             return HTMLResponse("Маршрут не найден", status_code=404)
-        path = folder / "itinerary.txt"
-        if not path.exists():
+        try:
+            text = html.escape(await run_in_threadpool(_read_itinerary, folder))
+        except RouteRecoveryRequired:
+            log_event("route.recovery.required", level=40, run_id=run_id)
+            return HTMLResponse("Маршрут требует восстановления.", status_code=503)
+        except OSError:
             return HTMLResponse("Маршрут не найден", status_code=404)
-        text = html.escape(path.read_text(encoding="utf-8"))
         return HTMLResponse(_shell("Маршрут текстом", f'<div class="card"><pre style="white-space:pre-wrap;font:inherit">{text}</pre></div>', user))
 
     @app.get("/health")
