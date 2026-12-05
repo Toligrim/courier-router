@@ -16,10 +16,11 @@ import pytest
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 
-from courier_router import cli, drafts, web, yandex_maps
+from courier_router import cli, drafts, route_edit, web, yandex_maps
 from courier_router.config import Config
 from courier_router.domain import GeoPoint
 from courier_router.errors import GeocodingError
+from courier_router.geocode import YandexMapsGeocoder
 
 
 PRIVATE = "кв. 9876"
@@ -28,10 +29,10 @@ OTHER = "synthetic-other"
 PASSWORD = "synthetic-password"
 
 
-def workbook(count=6, *, changed=False):
+def workbook(count=6, *, changed=False, district="Учебная зона"):
     book = Workbook()
     for i in range(1, count + 1):
-        book.active.append(["Доставка", 960000 + i, "", "Учебная зона",
+        book.active.append(["Доставка", 960000 + i, "", district,
                             f"Санкт-Петербург, ул Учебная, д {i}, {PRIVATE}",
                             "", "", "Бесплатно", "Изменение" if changed else ""])
     stream = io.BytesIO()
@@ -309,7 +310,7 @@ def test_cod106_parallel_replayed_revision_executes_once(scenario, client):
     assert state(folder)["revision"] == 1
 
 
-@pytest.mark.parametrize("failure", ["geometry", "render", "incomplete_solution"])
+@pytest.mark.parametrize("failure", ["geometry", "render", "incomplete_solution", "duplicate_solution", "publish"])
 def test_cod106_routing_failure_never_publishes_partial_route(scenario, client, monkeypatch, failure):
     folder = create(client, scenario)
     assert action(client, folder, "geocode", 0).status_code == 303
@@ -323,9 +324,18 @@ def test_cod106_routing_failure_never_publishes_partial_route(scenario, client, 
             path.write_bytes(b"partial image")
             fail()
         monkeypatch.setattr(cli, "render_map", partial)
+    elif failure == "publish":
+        replace_file = route_edit.os.replace
+        def fail_publish(source, target):
+            if Path(target) == folder / "route.json" and ".draft-route-" in str(source):
+                fail()
+            return replace_file(source, target)
+        monkeypatch.setattr(route_edit.os, "replace", fail_publish)
     else:
+        indices = [] if failure == "incomplete_solution" else [0, 0, 2, 3, 4, 5]
         monkeypatch.setattr(cli, "solve_single_vehicle",
-                            lambda *a, **k: SimpleNamespace(feasible=True, visits=[]))
+                            lambda *a, **k: SimpleNamespace(feasible=True, visits=[
+                                SimpleNamespace(stop_index=i) for i in indices]))
     assert action(client, folder, "finalize", 1).status_code == 303
     saved = state(folder)
     assert saved["state"] == "failed" and saved["phase"] == "routing"
@@ -471,3 +481,126 @@ def test_cod106_database_open_failure_preserves_pending_rows(scenario, client, m
     Path(scenario.cfg.db_path).unlink()
     assert action(client, folder, "geocode", 1).status_code == 303
     assert state(folder)["state"] == "ready"
+
+
+@pytest.mark.parametrize("bad,reason", [(float("nan"), "invalid_coordinates"), (55.75, "outside_expected_area")])
+def test_cod106_invalid_coordinate_never_reaches_matrix(scenario, client, monkeypatch, bad, reason):
+    original = scenario.geo.geocode
+    def geocode(address, district=""):
+        point = original(address, district)
+        if scenario.geo.calls[-1] == 2:
+            point.lat = bad
+        return point
+    monkeypatch.setattr(scenario.geo, "geocode", geocode)
+    folder = create(client, scenario)
+    assert action(client, folder, "geocode", 0).status_code == 303
+    saved = state(folder)
+    assert saved["rows"][1]["status"] == "rejected"
+    assert reason in saved["rows"][1]["reason_codes"]
+    assert saved["rows"][5]["status"] == "accepted"
+    assert action(client, folder, "finalize", 1).status_code == 409
+    assert scenario.router.calls == []
+
+
+def test_cod106_yandex_prefetch_error_does_not_abort_later_rows(scenario, client, monkeypatch):
+    cfg = replace(scenario.cfg, geocoder="yandex")
+    monkeypatch.setattr(web, "Config", lambda: cfg)
+    monkeypatch.setattr(cli, "get_geocoder", lambda c: YandexMapsGeocoder())
+    calls = []
+    failing = {2}
+    def lookup(jobs):
+        result = {}
+        for key, query, _ in jobs:
+            assert PRIVATE not in query and "9876" not in query
+            row = next(i for i in range(1, 7) if f"д {i}" in query)
+            calls.append(row)
+            if row in failing:
+                # A batch-level failure before the legacy per-stop try block.
+                raise GeocodingError("timeout", PRIVATE)
+            result[key] = yandex_maps.YResult(
+                60.0 + row / 1000, 30.0, f"Учебная улица, {row}", "Санкт-Петербург",
+                "https://example.invalid/synthetic-card", True)
+        return result
+    monkeypatch.setattr(yandex_maps, "lookup_batch", lookup)
+    folder = create(client, scenario, workbook(district=""))
+    assert action(client, folder, "geocode", 0).status_code == 303
+    checked = state(folder)
+    assert checked["rows"][1]["status"] == "technical_error"
+    assert "timeout" in checked["rows"][1]["reason_codes"]
+    assert checked["rows"][5]["status"] == "accepted"
+    assert calls == list(range(1, 7))
+    failing.clear()
+    assert action(client, folder, "geocode", 1).status_code == 303
+    assert state(folder)["state"] == "ready"
+    assert calls == list(range(1, 7)) + [2]
+
+
+def test_cod106_dictionary_change_blocks_mixed_resolution_context(scenario, client):
+    scenario.geo.dictionary_version = "synthetic-a"
+    scenario.geo.failures[2] = GeocodingError("timeout", PRIVATE)
+    folder = create(client, scenario)
+    assert action(client, folder, "geocode", 0).status_code == 303
+    original = state(folder)["rows"]
+    scenario.geo.dictionary_version = "synthetic-b"
+    scenario.geo.failures.clear()
+    assert action(client, folder, "geocode", 1).status_code == 409
+    saved = state(folder)
+    assert saved["state"] == "failed" and not saved["retryable"]
+    assert saved["rows"] == original
+    assert saved["reason_codes"] == ["policy_stale_confirmation"]
+    assert scenario.geo.calls == list(range(1, 7))
+    assert action(client, folder, "finalize", 2).status_code == 409
+
+
+def test_cod106_recovery_marker_blocks_read_and_retry(scenario, client):
+    folder = create(client, scenario)
+    assert action(client, folder, "geocode", 0).status_code == 303
+    recovery = folder / ".edit-rollback-synthetic"
+    recovery.mkdir()
+    original = (folder / "draft.json").read_bytes()
+    (recovery / "draft.json").write_bytes(original)
+    assert client.get(f"/routes/{folder.name}/draft").status_code == 503
+    assert action(client, folder, "finalize", 1).status_code == 503
+    assert client.post(f"/routes/{folder.name}/delete", follow_redirects=False).status_code == 503
+    assert (recovery / "draft.json").read_bytes() == original
+    assert (folder / "draft.json").read_bytes() == original
+    assert scenario.router.calls == []
+
+
+def test_cod106_concurrent_upload_same_fingerprint_creates_one_run(scenario):
+    barrier = threading.Barrier(2)
+    def worker():
+        barrier.wait(timeout=5)
+        return drafts.create_draft(scenario.cfg, scenario.root, OWNER, scenario.payload,
+                                   ".xlsx", "synthetic.xlsx", "2026-01-01", "10:00", "open")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a, b = pool.submit(worker), pool.submit(worker)
+        assert a.result(timeout=15) == b.result(timeout=15)
+    assert len(list(scenario.root.glob("*/draft.json"))) == 1
+
+
+def test_cod106_identical_upload_by_other_account_is_private(scenario, client):
+    folder = create(client, scenario)
+    with TestClient(web.create_app("other-secret"), base_url="https://testserver") as other:
+        login(other, OTHER)
+        result = upload(other, scenario.payload)
+        assert result.status_code == 303
+        other_id = result.headers["location"].split("/")[2]
+        assert other_id != folder.name
+        assert other.get(f"/routes/{folder.name}/draft").status_code == 404
+        assert client.get(f"/routes/{other_id}/draft").status_code == 404
+        assert state(web._user_runs_root(OTHER) / other_id)["owner"] == OTHER
+    assert state(folder)["owner"] == OWNER
+
+
+@pytest.mark.parametrize("params", [{"day": "bad"}, {"depart": "25:00"}, {"end": "invalid"}])
+def test_cod106_invalid_parameters_rejected_before_creation(scenario, client, params):
+    assert upload(client, scenario.payload, **params).status_code == 400
+    assert not list(scenario.root.glob("*/draft.json"))
+    assert scenario.geo.calls == [] and scenario.router.calls == []
+
+
+def test_cod106_upload_size_limit(scenario, client, monkeypatch):
+    monkeypatch.setattr(drafts, "MAX_UPLOAD_BYTES", 1)
+    assert upload(client, scenario.payload).status_code == 413
+    assert not list(scenario.root.glob("*/draft.json"))
