@@ -61,6 +61,8 @@ REASON_CODES = frozenset("""
     v2_areas_missing_request v2_areas_missing_candidate v2_areas_conflict
     v2_areas_ambiguous v2_supported_street_correction v2_request_unresolved
     v2_candidate_unresolved v2_dictionary_uncertain v2_components_match
+    v2_search_selected v2_search_ambiguous v2_search_incomplete
+    v2_search_unsafe_query v2_search_request_conflict v2_search_no_verified v2_search_all_rejected
 """.split())
 _ENUMS = {
     "stage": set("parse pdf_conversion geocode depot routing_matrix optimization routing_geometry render_map diagnostics".split()),
