@@ -167,7 +167,10 @@ def build_queries(parts: AddressComponents, enrichment: Enrichment | None = None
 def _verdict(request: AddressComponents, card: ProviderCard, enrichment: Enrichment | None):
     if (not isinstance(card, ProviderCard) or not isinstance(card.title, str)
             or not isinstance(card.subtitle, str) or type(card.is_house) is not bool
-            or not card.title.strip()):
+            or not card.title.strip()
+            or card.object_kind not in ("house", "organization", "street", "unknown")
+            or (card.is_house and card.object_kind in ("organization", "street"))
+            or (not card.is_house and card.object_kind == "house")):
         raise GeocodingError("extraction", "invalid opened card")
     return compare_address(request, parse_candidate(card), enrichment)
 
@@ -194,7 +197,7 @@ def _identity(card: ProviderCard) -> tuple | None:
             or type(card.lat) not in (int, float) or type(card.lon) not in (int, float)
             or not isfinite(card.lat) or not isfinite(card.lon)):
         return None
-    return (card.provider_ref, card.title, card.subtitle, card.is_house, card.lat, card.lon)
+    return (card.provider_ref, card.title, card.subtitle, card.is_house, card.lat, card.lon, card.object_kind)
 
 
 def select_candidate(request: AddressComponents, backend: SearchBackend,
@@ -202,7 +205,8 @@ def select_candidate(request: AddressComponents, backend: SearchBackend,
     """Bounded primary + optional fallback search. No selected candidate on review.
 
     Any incomplete scan, error, or distinct plausible house prevents verified.
-    A non-house card cannot compete as a verified building. Actual coordinate
+    Explicit organization/street cards do not compete as buildings; unknown
+    object kind remains a possible alternative. Actual coordinate
     safety, route admission and user confirmations remain COD-103.
     """
     start = monotonic()
@@ -243,6 +247,10 @@ def select_candidate(request: AddressComponents, backend: SearchBackend,
 
     queries = build_queries(request, enrichment)
     if not queries:
+        if any(c.state == "conflict" for c in (
+                *(getattr(request, k) for k in _GEOGRAPHIC), *request.areas,
+                *request.parent_localities)):
+            return result("rejected", ("v2_search_request_conflict",))
         return result("review", ("v2_search_unsafe_query",))
 
     for query in queries:
@@ -294,7 +302,8 @@ def select_candidate(request: AddressComponents, backend: SearchBackend,
                 return error(exc, query.kind, "open", started, index, rank)
 
     verified = [c for c in candidates if c.verdict.status == "verified"]
-    plausible = [c for c in candidates if c.verdict.status == "review" and c.card.is_house]
+    plausible = [c for c in candidates if c.verdict.status == "review"
+                 and c.card.object_kind not in ("organization", "street")]
     if incomplete:
         return result("review", ("v2_search_incomplete",))
     if len(verified) > 1 or (verified and plausible):
