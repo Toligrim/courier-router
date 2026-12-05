@@ -104,6 +104,7 @@
                 "invalid_coordinates",
                 "policy_review_required",
                 "policy_unavailable_result",
+                "policy_invalid_confidence",
                 "policy_manual_point",
                 "policy_auto_accepted",
                 "policy_candidate_selected",

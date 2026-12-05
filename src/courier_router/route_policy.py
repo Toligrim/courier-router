@@ -12,7 +12,7 @@ from typing import Literal
 
 from .address_components import AddressComponents, NamedPlace
 from .address_validation import compare_address, parse_candidate
-from .candidate_search import Candidate, SelectionResult
+from .candidate_search import Candidate, SelectionResult, SEARCH_VERSION
 from .gar_enrichment import Enrichment
 
 POLICY_VERSION = 1
@@ -27,7 +27,7 @@ _CONFLICTS = frozenset({"city_mismatch", "region_mismatch", "locality_mismatch",
 
 
 def _number(value):
-    return type(value) in (int, float) and isfinite(value)
+    return type(value) is int or type(value) is float and isfinite(value)
 
 
 @dataclass(frozen=True)
@@ -99,8 +99,10 @@ def legacy_decision(policy: RoutePolicy, geo, *, explicit_manual=False,
     if explicit_manual and not requires_review:
         return manual_decision(policy, geo.lat, geo.lon)
     confidence = getattr(geo, "confidence", None)
+    if not _number(confidence) or not 0 <= confidence <= 1:
+        return RouteDecision("rejected", ("policy_invalid_confidence",))
     if (requires_review or status not in (None, "verified", "resolved")
-            or not _number(confidence) or not 0.90 <= confidence <= 1.0
+            or confidence < 0.90
             or getattr(geo, "precision", None) not in HOUSE_PRECISIONS
             or isinstance(codes, (list, tuple)) and any(
                 isinstance(code, str) and code in {"house_missing", "block_missing", "structure_missing",
@@ -141,7 +143,9 @@ def _candidate_decision(context: DecisionContext, candidate: Candidate, index: i
         return RouteDecision("rejected", ("policy_stale_confirmation",))
     if (verdict.status == "rejected" or any(c.relation == "conflict" for c in verdict.components)):
         return RouteDecision("rejected", ("strong_mismatch",))
-    if (context.request.region.value not in _REGIONS or not card.is_house
+    if context.request.region.state == "known" and context.request.region.value not in _REGIONS:
+        return RouteDecision("rejected", ("outside_expected_area",))
+    if (context.request.region.value not in _REGIONS or card.is_house is not True
             or card.object_kind in ("street", "organization")):
         return RouteDecision("review", ("policy_review_required",))
     core = {c.field for c in verdict.components if c.relation == "match"}
@@ -160,7 +164,7 @@ def _candidate_decision(context: DecisionContext, candidate: Candidate, index: i
 
 def decide_route(context: DecisionContext, confirmation: Confirmation | None = None) -> RouteDecision:
     selection = context.selection
-    if context.policy_version != POLICY_VERSION:
+    if context.policy_version != POLICY_VERSION or selection.search_version != SEARCH_VERSION:
         return RouteDecision("rejected", ("policy_stale_confirmation",))
     if selection.status in ("rejected", "not_found", "technical_error"):
         reason = "strong_mismatch" if selection.status == "rejected" else "policy_unavailable_result"
@@ -181,6 +185,8 @@ def decide_route(context: DecisionContext, confirmation: Confirmation | None = N
         return _candidate_decision(context, selection.candidates[i], i, confirmation.action)
     if selection.status == "verified" and selection.selected is not None:
         indices = [i for i, c in enumerate(selection.candidates) if c == selection.selected]
-        if len(indices) == 1:
+        plausible = [c for c in selection.candidates if c.verdict.status in ("verified", "review")
+                     and c.card.object_kind not in ("street", "organization")]
+        if len(indices) == 1 and plausible == [selection.selected]:
             return _candidate_decision(context, selection.selected, indices[0], "automatic")
     return RouteDecision("review", ("policy_review_required",))

@@ -45,6 +45,7 @@ def context(cards, address=ADDRESS, complete=True):
     (float("nan"), 30, "invalid_coordinates"), (60, float("inf"), "invalid_coordinates"),
     (True, 30, "invalid_coordinates"), ("60", 30, "invalid_coordinates"),
     (91, 30, "invalid_coordinates"), (60, -181, "invalid_coordinates"),
+    (10**1000, 30, "invalid_coordinates"),
     (55.75, 37.62, "outside_expected_area"), (58.19, 30, "outside_expected_area"),
     (60, 36.51, "outside_expected_area"),
 ])
@@ -136,7 +137,7 @@ def test_legacy_conflict_independent_of_confidence(reason):
 
 @pytest.mark.parametrize("status,precision,confidence", [
     ("review", "house", 0.99), ("verified", "street", 0.99),
-    ("verified", "house", 0.65), ("verified", "house", float("nan")),
+    ("verified", "house", 0.65),
 ])
 def test_legacy_review_is_not_route_admission(status, precision, confidence):
     geo = GeoPoint(60, 30, "stub", ADDRESS, precision, confidence,
@@ -158,3 +159,61 @@ def test_unconfirmed_provider_depot():
     geo = GeoPoint(60, 30, "stub", ADDRESS, "street", 0.99)
     with pytest.raises(GeocodingError):
         cli.depot(c, SimpleNamespace(geocode=lambda *a: geo))
+
+
+@pytest.mark.parametrize("confidence", [float("nan"), float("inf"), None, -1, 2, True])
+def test_invalid_confidence_blocks_before_cache(confidence):
+    geo = GeoPoint(60, 30, "stub", ADDRESS, "house", confidence)
+    assert legacy_decision(POLICY, geo).reason_codes == ("policy_invalid_confidence",)
+
+
+@pytest.mark.parametrize("override", [False, True])
+@pytest.mark.parametrize("kind", ["cache_conflict", "cache_outside", "alias_outside"])
+def test_warm_cache_and_alias_revalidated(tmp_path, override, kind):
+    from courier_router.storage import Storage
+
+    db = Storage(str(tmp_path / "test.sqlite"))
+    try:
+        if kind == "alias_outside":
+            db.put_alias(ADDRESS, "", 55.75, 37.62)
+        else:
+            geo = GeoPoint(55.75 if kind == "cache_outside" else 60, 30, "dadata_suggest",
+                           ADDRESS, "house", 0.99,
+                           raw={"_resolver": {"version": cli.RESOLVER_VERSION,
+                                             "status": "resolved",
+                                             "reasons": ["house_mismatch"] if kind == "cache_conflict" else []}})
+            db.put_geocode(ADDRESS, "", geo)
+        cfg = SimpleNamespace(geocoder="dadata", llm_provider="none")
+        stop = SimpleNamespace(address_raw=ADDRESS, district="", source_row=2, order_no=2,
+                               warnings=[], geo=None, coord_status="ok")
+        class NoProvider:
+            def geocode(self, *args):
+                pytest.fail("warm result must be checked without provider")
+        rows = {}
+        with pytest.raises(RuntimeError):
+            cli.geocode_stops(cfg, [stop], db, allow_low_confidence=override,
+                              geocoder=NoProvider(), diagnostic_rows=rows)
+        assert rows[2]["outcome"] == "rejected"
+        assert "override_allowed" not in rows[2]["reason_codes"]
+    finally:
+        db.con.close()
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_legacy_review_cache_remains_review(tmp_path, override):
+    from courier_router.storage import Storage
+
+    db = Storage(str(tmp_path / "test.sqlite"))
+    try:
+        geo = GeoPoint(60, 30, "dadata_suggest", ADDRESS, "house", 0.99,
+                       raw={"_resolver": {"version": cli.RESOLVER_VERSION, "status": "review"}})
+        db.put_geocode(ADDRESS, "", geo)
+        cfg = SimpleNamespace(geocoder="dadata", llm_provider="none")
+        stop = SimpleNamespace(address_raw=ADDRESS, district="", source_row=2, order_no=2,
+                               warnings=[], geo=None, coord_status="ok")
+        report, = cli.geocode_stops(cfg, [stop], db, allow_low_confidence=override, geocoder=object())
+        assert report["source"] == "cache" and report["requires_review"]
+        with pytest.raises(GeocodingError, match="Строка 2"):
+            cli._require_route_geo(cfg, stop.geo, requires_review=True, row=2)
+    finally:
+        db.con.close()

@@ -37,7 +37,7 @@ REASON_CODES = frozenset("""
     provider_result provider_attempt cache_refresh raw_cache_hit raw_cache_miss raw_cache_stale raw_cache_retry_miss
     not_attempted not_found timeout unavailable blocked extraction technical_error
     strong_mismatch outside_expected_area override_allowed low_confidence coarse_precision
-    invalid_coordinates policy_review_required policy_unavailable_result policy_manual_point policy_auto_accepted policy_candidate_selected policy_details_confirmed policy_stale_confirmation policy_search_incomplete
+    invalid_coordinates policy_review_required policy_unavailable_result policy_invalid_confidence policy_manual_point policy_auto_accepted policy_candidate_selected policy_details_confirmed policy_stale_confirmation policy_search_incomplete
     parse_error geocode_error matrix_error solver_error solver_infeasible geometry_error
     render_error diagnostics_error http_error transport_error internal_error
     normalization_unchanged normalization_unavailable normalization_unparsed
@@ -136,7 +136,7 @@ def error_reason(exc):
         if isinstance(exc, GeocodingError):
             return exc.code if exc.code in {"not_found", "timeout", "unavailable", "blocked", "extraction", "invalid_coordinates",
                                                   "outside_expected_area", "strong_mismatch", "policy_review_required",
-                                                  "policy_unavailable_result"} else "geocode_error"
+                                                  "policy_unavailable_result", "policy_invalid_confidence"} else "geocode_error"
         if isinstance(exc, httpx.TimeoutException) or isinstance(exc, TimeoutError):
             return "timeout"
         if isinstance(exc, httpx.HTTPStatusError):

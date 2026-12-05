@@ -409,13 +409,14 @@ def test_edit_route_recomputes_for_owner(monkeypatch, tmp_path):
     assert calls["args"][3] == {1: (59.9, 30.4)}
 
 
-def test_edit_route_rejects_out_of_region_coord(monkeypatch, tmp_path):
+@pytest.mark.parametrize("point", [[12.3, 45.6], [55.75, 37.62], [None, 30], [True, 30], ["60", 30]])
+def test_edit_route_rejects_out_of_region_coord(monkeypatch, tmp_path, point):
     client = _client_logged_in(monkeypatch, tmp_path)
     folder = web._user_runs_root("tolya") / "editablerun2"
     _write_run(folder, "tolya")
     monkeypatch.setattr(web, "recompute_route", lambda *a, **k: pytest.fail("must not recompute"))
     r = client.post("/routes/editablerun2/edit",
-                    json={"order": [1], "deleted": [], "coords": {"1": [12.3, 45.6]}})
+                    json={"order": [1], "deleted": [], "coords": {"1": point}})
     assert r.status_code == 400
 
 

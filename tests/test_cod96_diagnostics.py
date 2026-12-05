@@ -276,3 +276,29 @@ def test_alias_and_existing_cache_have_safe_source_codes(scenario, tmp_path, mon
     assert first["source"] == "alias" and "alias_hit" in first["reason_codes"]
     assert second["source"] == "cache" and "legacy_evidence_unavailable" in second["reason_codes"]
     assert third["source"] == "cache" and "final_cache_hit" in third["reason_codes"]
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_review_diagnostic_saved_but_not_routed(scenario, monkeypatch, override):
+    s = scenario
+    s.args.allow_low_confidence = override
+
+    def lookup(jobs):
+        result = {}
+        for key, query, _ in jobs:
+            value = s.card(query)
+            if "д 13" in query:
+                value.is_house = False
+            result[key] = value
+        return result
+
+    monkeypatch.setattr(ym, "lookup_batch", lookup)
+    monkeypatch.setattr(cli, "get_router", lambda c: pytest.fail("review must not reach router"))
+    with pytest.raises(GeocodingError) as caught:
+        cli.cmd_plan(s.args)
+    assert caught.value.code == "policy_review_required"
+    report, _ = _safe_report(s)
+    assert report["complete"]
+    assert [r["outcome"] for r in report["stops"]] == ["accepted", "review", "accepted"]
+    assert "policy_review_required" in report["stops"][1]["reason_codes"]
+    assert not (s.out / "route.json").exists()

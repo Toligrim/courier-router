@@ -37,6 +37,7 @@ def user_error(exc: Exception) -> str:
                 "strong_mismatch": "Найденная точка не соответствует адресу в таблице.",
                 "policy_review_required": "Адрес не подтверждён. Проверьте адрес или укажите точку вручную.",
                 "policy_unavailable_result": "Нет допустимого результата поиска адреса.",
+                "policy_invalid_confidence": "Некорректная оценка точности найденной точки.",
             }
             return prefix + messages.get(error.code, messages["unavailable"])
         if isinstance(error, TableError):

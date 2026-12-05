@@ -192,6 +192,7 @@ def _flag_coord(s, note: str, r: dict | None = None) -> None:
         r["coord_status"] = "review"
         r["coord_note"] = note
         r["requires_review"] = True
+        r["policy_reason_codes"] = ["policy_review_required"]
 
 
 def _clear_coord_flag(s, r: dict | None = None) -> None:
@@ -287,6 +288,11 @@ def _record_stop(rows, s, source, outcome, reason=None, *, geocoder=None):
 
 
 def geocode_stops(c, stops, store, allow_low_confidence=False, *, geocoder=None, diagnostic_rows=None):
+    """Collect provider/diagnostic rows. Review is not authorization for routing.
+
+    allow_low_confidence is a compatibility no-op; _cmd_plan enforces admission
+    after the reports have been written.
+    """
     g = geocoder if geocoder is not None else get_geocoder(c)
     report = []
     get_alias = getattr(store, "get_alias", None)
@@ -617,6 +623,8 @@ def _cmd_plan(args):
             write_private_json(out/"geocoding-report.json", report)
         # A diagnostic review is not route permission, irrespective of the old flag.
         with stage("geocode", provider=c.geocoder):
+            if len(stops) != len(report) or any(s.source_row != row["row"] for s, row in zip(stops, report)):
+                raise GeocodingError("policy_unavailable_result", "Неполный отчёт геокодирования")
             for s, row in zip(stops, report):
                 _require_route_geo(c, s.geo, explicit_manual=row["source"] == "alias",
                                    requires_review=row["requires_review"], row=s.source_row)
