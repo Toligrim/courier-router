@@ -67,7 +67,8 @@ def run(address, backend, **kwargs):
 
 
 @pytest.mark.parametrize("address", [
-    ADDRESS + ", кв 8, офис 7, подъезд 3, этаж 2, комментарий: PRIVATE",
+    ADDRESS + ", кв 8, подъезд 3, этаж 2, комментарий: PRIVATE",
+    ADDRESS + ", офис 7",
     AREA + ", кв 99",
     REGIONAL + ", кв 10",
 ])
@@ -96,6 +97,7 @@ def test_fallback_preserves_all_other_components_and_original():
     "Санкт-Петербург, мкр Северный, д 12",
     "Санкт-Петербург, ул Учебная",
     ADDRESS + ", PRIVATE UNKNOWN",
+    ADDRESS + ", кв 8, офис 7",
     ADDRESS + ", мкр Северный, мкр Южный",
     "Ленинградская обл, тер Садовая, ул Учебная, д 12",
 ])
@@ -422,3 +424,41 @@ def test_browser_search_failure_vs_empty(fake_coords, url, timeout, body, status
     page = FakePage(url=url, timeout=timeout, body=body)
     result = search_yandex_candidates(ADDRESS, FakeContext(page))
     assert result.status == status and reason in result.reason_codes and page.closed
+
+
+def test_fallback_territory_only_when_core_complete():
+    parts = parse_address("Ленинградская обл, г Тестоград, тер Садовая, ул Учебная, д 12")
+    primary, fallback = build_queries(parts)
+    assert "тер садовая" in primary.text and "тер " not in fallback.text
+    assert "г тестоград" in fallback.text and "д 12" in fallback.text
+    assert fallback.excluded_context == parts.areas[0].evidence
+
+
+def test_incomplete_primary_card_can_be_disambiguated_only_by_full_match():
+    missing = house("missing", title="Учебная улица, 12к2")
+    complete = house("complete", title="Учебная улица, 12к2",
+                     subtitle="мкр Северный, Санкт-Петербург")
+    result = run(AREA, FakeBackend([SearchBatch(direct=missing), SearchBatch(direct=complete)]))
+    # A distinct incomplete house still competes; do not silently choose.
+    assert result.status == "review" and result.search_count == 2
+    assert result.reason_codes == ("v2_search_ambiguous",)
+
+
+def test_same_ref_different_text_remains_two_candidates():
+    a, b = house(), house(subtitle="мкр Северный, Санкт-Петербург")
+    backend = FakeBackend([SearchBatch((snippet(a), snippet(a)))])
+    opened = iter([a, b])
+
+    def open_card(item):
+        backend.opens.append(item.token)
+        return next(opened)
+
+    backend.open_candidate = open_card
+    result = run(ADDRESS, backend)
+    assert result.status == "review" and len(result.candidates) == 2
+
+
+def test_bad_object_type_is_technical_not_verified():
+    card = replace(house(), object_kind="organization")
+    result = run(ADDRESS, FakeBackend([SearchBatch(direct=card)]))
+    assert result.status == "technical_error" and not result.candidates
