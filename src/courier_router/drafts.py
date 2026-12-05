@@ -69,7 +69,12 @@ def _policy_stamp(c):
             "normalizer": cli.NORMALIZER_VERSION,
             "region": asdict(RoutePolicy.from_config(c)), "geocoder": c.geocoder,
             "crosscheck": bool(getattr(c, "yandex_crosscheck", False)),
-            "llm_provider": c.llm_provider}
+            "llm_provider": c.llm_provider,
+            "settings_digest": _digest([
+                c.depot_address, c.depot_lat, c.depot_lon, c.default_service_min,
+                getattr(c, "address_dictionary_dir", ""),
+                getattr(c, "yandex_xcheck_warn_m", 75),
+            ])}
 
 
 def _validate_parameters(day, depart, end):
@@ -104,6 +109,8 @@ def _load(folder, owner, *, check_expiry=True):
         raise DraftNotFound() from None
     if (state.get("schema_version") != SCHEMA_VERSION or state.get("state") not in STATES
             or state.get("owner") != owner or state.get("source_digest") != _digest(state["source"])
+            or state.get("phase") not in ("parse", "geocode", "routing")
+            or type(state.get("total")) is not int
             or type(state.get("revision")) is not int or state["revision"] < 0
             or any(state.get(key) != meta.get(key) for key in ("date", "depart", "end"))
             or state.get("total") != len(state["source"]) or len(state["source"]) > MAX_STOPS
@@ -189,7 +196,7 @@ def create_draft(c, root: Path, owner: str, payload: bytes, suffix: str,
                 original.chmod(0o600)
                 write_private_json(work / "meta.json", {
                     "date": day, "depart": depart, "end": end,
-                    "uploaded_by": owner, "filename": filename,
+                    "uploaded_by": owner, "filename": filename[:255],
                 })
                 now = time.time()
                 state = {"schema_version": SCHEMA_VERSION, "owner": owner,
