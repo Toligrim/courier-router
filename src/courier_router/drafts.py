@@ -259,10 +259,10 @@ def _stop(source):
     return Stop(**data)
 
 
-def _policy(c, geo, report):
+def _policy(c, geo, report, coord_status):
     return legacy_decision(RoutePolicy.from_config(c), geo,
                            explicit_manual=report.get("source") == "alias",
-                           requires_review=bool(report.get("requires_review")))
+                           requires_review=coord_status != "ok" or bool(report.get("requires_review")))
 
 
 def _check_stamp(c, state):
@@ -280,7 +280,7 @@ def _geocode_row(c, store, geocoder, source, prior):
         if len(reports) != 1 or reports[0]["row"] != stop.source_row:
             raise ValueError("Incomplete stop report")
         report = reports[0]
-        decision = _policy(c, stop.geo, report)
+        decision = _policy(c, stop.geo, report, stop.coord_status)
         status = decision.status
         codes = list(decision.reason_codes)
     except Exception as exc:
@@ -296,21 +296,25 @@ def _geocode_row(c, store, geocoder, source, prior):
         store.con.rollback()
         log_event("draft.stop.failed", level=40, source_row=stop.source_row, exc_info=True)
     entry = diagnostics.get(stop.source_row, {})
-    result = {"source_row": stop.source_row, "status": status,
-              "attempts": prior["attempts"] + 1,
-              "reason_codes": reason_codes([*codes, *entry.get("reason_codes", [])]),
-              "diagnostic": entry, "report": report,
-              "geo": asdict(stop.geo) if stop.geo is not None else None,
-              "coord_status": stop.coord_status, "coord_note": stop.coord_note,
-              "warnings": stop.warnings}
     try:
+        result = {"source_row": stop.source_row, "status": status,
+                  "attempts": prior["attempts"] + 1,
+                  "reason_codes": reason_codes([*codes, *entry.get("reason_codes", [])]),
+                  "diagnostic": entry, "report": report,
+                  "geo": asdict(stop.geo) if stop.geo is not None else None,
+                  "coord_status": stop.coord_status, "coord_note": stop.coord_note,
+                  "warnings": stop.warnings}
         if _pretty_size(result) > MAX_RESULT_BYTES:
             raise ValueError("Oversized evidence")
-    except (ValueError, TypeError, OverflowError):
-        # Invalid/oversized evidence must never become accepted or be silently
-        # truncated into a usable candidate.
-        result = {"source_row": stop.source_row, "status": "technical_error",
-                  "attempts": prior["attempts"] + 1, "reason_codes": ["extraction"]}
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        # Keep a known rejection (e.g. NaN) blocked with its actual reason.
+        # Other unpersistable evidence becomes a retryable extraction failure,
+        # never a truncated, usable candidate.
+        rejected = status == "rejected"
+        result = {"source_row": stop.source_row,
+                  "status": "rejected" if rejected else "technical_error",
+                  "attempts": prior["attempts"] + 1,
+                  "reason_codes": reason_codes([*codes, "extraction"]) if rejected else ["extraction"]}
     return result
 
 
@@ -348,8 +352,12 @@ def geocode_draft(c, folder, owner, revision):
             return state
         if state["state"] in ("ready", "completed") or state["phase"] in ("parse", "routing"):
             return state
+        if state["state"] == "failed" and not state["retryable"]:
+            raise DraftConflict("Draft requires a new import")
         _check_stamp(c, state)
         targets = [i for i, row in enumerate(state["rows"]) if row["status"] in RETRY_ROWS]
+        if not targets and state["state"] == "needs_review":
+            return state
         state["revision"] += 1
         if not targets:
             # A worker may have died after its final row checkpoint but before
@@ -380,10 +388,16 @@ def geocode_draft(c, folder, owner, revision):
             state.update(state="ready" if ready else "needs_review",
                          retryable=any(row["status"] in RETRY_ROWS for row in state["rows"]))
         except DraftConflict:
+            state.update(state="failed", retryable=False, reason_codes=["policy_stale_confirmation"])
+            _save(folder, state)
             raise
         except Exception as exc:
             state.update(state="failed", retryable=True, reason_codes=[error_reason(exc)])
             log_event("draft.geocode.failed", level=40, exc_info=True)
+            try:
+                _diagnostics(folder, state)
+            except Exception:
+                log_event("draft.diagnostics.failed", level=40, exc_info=True)
         finally:
             if store is not None:
                 store.con.close()
@@ -403,7 +417,7 @@ def _admitted_stops(c, state):
         stop.coord_status = row["coord_status"]
         stop.coord_note = row["coord_note"]
         stop.warnings = row["warnings"]
-        if not _policy(c, stop.geo, row["report"]).allowed:
+        if not _policy(c, stop.geo, row["report"], stop.coord_status).allowed:
             raise DraftConflict("Stored stop no longer admitted")
         stops.append(stop)
     return stops
@@ -436,7 +450,8 @@ def finalize_draft(c, folder, owner, revision):
         if _is_replay(state, revision) or state["state"] == "completed":
             return state
         if state["state"] != "ready" and not (state["phase"] == "routing"
-                                                and state["state"] in ("routing", "failed")):
+                                                and state["state"] in ("routing", "failed")
+                                                and state["retryable"]):
             raise DraftConflict("Draft is not ready")
         _check_stamp(c, state)
         stops = _admitted_stops(c, state)
@@ -448,7 +463,10 @@ def finalize_draft(c, folder, owner, revision):
             # Write diagnostics for every row before any routing provider call.
             _diagnostics(folder, state)
             d = _depot(c, state, owner)
-            state["depot"] = asdict(d)
+            depot_data = asdict(d)
+            if _pretty_size(depot_data) > MAX_RESULT_BYTES:
+                raise DraftLimit("Depot evidence too large")
+            state["depot"] = depot_data
             _save(folder, state)
             depart_min = cli.minutes(state["depart"])
             end = state["end"]
@@ -458,7 +476,8 @@ def finalize_draft(c, folder, owner, revision):
             sol = cli.solve_single_vehicle(stops, durations, distances, depart_min,
                                            end_mode=end, time_limit_sec=c.solver_time_limit_sec)
             indices = [v.stop_index for v in sol.visits]
-            if not sol.feasible or sorted(indices) != list(range(len(stops))):
+            if (not sol.feasible or any(type(i) is not int for i in indices)
+                    or sorted(indices) != list(range(len(stops)))):
                 raise RuntimeError("Incomplete route solution")
             ordered = [stops[i] for i in indices]
             points = [(d.lat, d.lon)] + [(s.geo.lat, s.geo.lon) for s in ordered]
@@ -487,6 +506,8 @@ def finalize_draft(c, folder, owner, revision):
                     pass
                 return completed
         except DraftConflict:
+            state.update(state="failed", retryable=False, reason_codes=["policy_stale_confirmation"])
+            _save(folder, state)
             raise
         except Exception as exc:
             # COD-105 compensation failure must remain fail-closed. Never
