@@ -2294,7 +2294,11 @@ def _home_page(user: str, error: str = "") -> str:
     if not runs_html:
         runs_html = '<div class="empty-state">Пока нет рассчитанных маршрутов.</div>'
     today = date.today().isoformat()
-    drafts_html = _draft_history(user) if _drafts_enabled() else ""
+    draft_mode = _drafts_enabled()
+    drafts_html = _draft_history(user) if draft_mode else ""
+    upload_label = "Создать черновик" if draft_mode else "Построить маршрут"
+    upload_progress = ("Сохраняю черновик. Это может занять несколько минут" if draft_mode
+                       else "Строю маршрут. Это может занять несколько минут")
     body = f"""{err}
 <section class="card">
   <h1>Новый маршрут</h1>
@@ -2327,7 +2331,7 @@ def _home_page(user: str, error: str = "") -> str:
       </div>
     </div>
     <p>Неподтверждённые адреса требуют проверки; общий допуск отключён.</p>
-    <div class="toolbar"><button class="btn" id="build-submit" type="submit" disabled>Построить маршрут</button></div>
+    <div class="toolbar"><button class="btn" id="build-submit" type="submit" disabled>{upload_label}</button></div>
   </form>
 </section>
 {drafts_html}
@@ -2338,7 +2342,7 @@ def _home_page(user: str, error: str = "") -> str:
 <div class="build-overlay" id="build-overlay" role="status" aria-live="polite" aria-busy="true" hidden>
   <div class="build-overlay-card">
     <div class="spinner" aria-hidden="true"></div>
-    <h2>Строю маршрут. Это может занять несколько минут</h2>
+    <h2>{upload_progress}</h2>
     <p class="muted">Не закрывайте страницу.</p>
   </div>
 </div>""" + HOME_JS
