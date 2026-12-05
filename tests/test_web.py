@@ -175,6 +175,7 @@ def test_pdf_upload_is_converted_before_planning(monkeypatch, tmp_path):
     assert calls["pdf"].suffix == ".pdf"
     assert calls["xlsx"].suffix == ".xlsx"
     assert Path(calls["args"].xlsx) == Path(calls["xlsx"])
+    assert calls["args"].alias_owner == "tolya"
 
 
 def test_failed_pdf_conversion_cleans_uploaded_files(monkeypatch, tmp_path):
@@ -396,17 +397,18 @@ def test_edit_route_recomputes_for_owner(monkeypatch, tmp_path):
     _write_run(folder, "tolya")
     calls = {}
 
-    def fake_recompute(c, fold, order, deleted, coords, store=None):
-        calls["args"] = (fold, order, deleted, coords)
+    def fake_recompute(c, fold, order, deleted, coords, store=None, *, expected_version):
+        calls["args"] = (fold, order, deleted, coords, store, expected_version)
         (fold / "route.json").write_text('{"manually_edited": true, "visits": []}', encoding="utf-8")
 
     monkeypatch.setattr(web, "recompute_route", fake_recompute)
     r = client.post("/routes/editablerun1/edit",
-                    json={"order": [3, 1], "deleted": [2], "coords": {"1": [59.9, 30.4]}})
+                    json={"order": [3, 1], "deleted": [2], "coords": {"1": [59.9, 30.4]}, "version": 0})
     assert r.status_code == 200 and r.json() == {"ok": True}
     assert calls["args"][1] == [3, 1]
     assert calls["args"][2] == {2}
     assert calls["args"][3] == {1: (59.9, 30.4)}
+    assert calls["args"][4:] == (None, 0)
 
 
 @pytest.mark.parametrize("point", [[12.3, 45.6], [55.75, 37.62], [None, 30], [True, 30], ["60", 30]])
@@ -416,7 +418,7 @@ def test_edit_route_rejects_out_of_region_coord(monkeypatch, tmp_path, point):
     _write_run(folder, "tolya")
     monkeypatch.setattr(web, "recompute_route", lambda *a, **k: pytest.fail("must not recompute"))
     r = client.post("/routes/editablerun2/edit",
-                    json={"order": [1], "deleted": [], "coords": {"1": point}})
+                    json={"order": [1], "deleted": [], "coords": {"1": point}, "version": 0})
     assert r.status_code == 400
 
 
@@ -433,11 +435,14 @@ def test_reset_route_restores_backup(monkeypatch, tmp_path):
     client = _client_logged_in(monkeypatch, tmp_path)
     folder = web._user_runs_root("tolya") / "resetrun0001"
     _write_run(folder, "tolya")
-    (folder / "route.original.json").write_text('{"feasible": true, "visits": [1,2,3]}', encoding="utf-8")
+    original = {"feasible": True, "visits": [{"stop": {"source_row": i}} for i in [3, 2, 1]]}
+    (folder / "route.original.json").write_text(json.dumps(original), encoding="utf-8")
     (folder / "itinerary.original.txt").write_text("orig", encoding="utf-8")
-    r = client.post("/routes/resetrun0001/reset", follow_redirects=False)
+    r = client.post("/routes/resetrun0001/reset", data={"version": "0"}, follow_redirects=False)
     assert r.status_code == 303
-    assert json.loads((folder / "route.json").read_text())["visits"] == [1, 2, 3]
+    restored = json.loads((folder / "route.json").read_text())
+    assert [v["stop"]["source_row"] for v in restored["visits"]] == [3, 2, 1]
+    assert restored["edit_version"] == 1
     assert not (folder / "route.original.json").exists()
 
 
@@ -484,3 +489,16 @@ def test_route_page_handles_infeasible_route_without_map():
     assert "Временные окна несовместимы" in page
     assert 'id="map"' not in page
     assert 'href="/">← К загрузке</a>' in page
+
+
+def test_pin_scope_ui_is_explicit_and_admin_only(monkeypatch):
+    monkeypatch.setenv("WEB_ALIAS_ADMINS", "admin")
+    meta = {"date": "2026-09-10", "depart": "10:00", "end": "open"}
+    route = _sample_route(review=False)
+    route["edit_version"] = 4
+    page = web._route_page("tolya", "abc123", meta, route)
+    assert 'data-edit-version="4"' in page
+    assert '<option value="route">Только этот маршрут</option>' in page
+    assert '<option value="personal">' in page
+    assert '<option value="global">' not in page
+    assert '<option value="global">' in web._route_page("admin", "abc123", meta, route)
