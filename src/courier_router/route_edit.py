@@ -18,6 +18,10 @@ class StaleRoute(RuntimeError):
     """The client edited an earlier structural revision."""
 
 
+class RouteRecoveryRequired(RuntimeError):
+    """A previous publication did not finish its cleanup or compensation."""
+
+
 @contextmanager
 def route_lock(folder: Path):
     locks = folder.parent / ".route-locks"
@@ -25,6 +29,10 @@ def route_lock(folder: Path):
     fd = os.open(locks / folder.name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        # A killed worker or failed compensation may have left preimages.
+        # Do not silently serve/overwrite a potentially mixed file set.
+        if folder.is_dir() and any(folder.glob(".edit-rollback-*")):
+            raise RouteRecoveryRequired("Route publication requires operator recovery")
         yield
     finally:
         os.close(fd)
@@ -88,6 +96,11 @@ def publish_artifacts(folder: Path, staged: dict[str, Path | None]):
                 previous[name] = backup
             else:
                 previous[name] = None
+        # The manifest distinguishes previously absent artifacts from
+        # missing/damaged preimages for operator-assisted recovery.
+        write_json(rollback / "manifest.json", {
+            "previously_present": {name: backup is not None for name, backup in previous.items()},
+        })
         try:
             for name, source in staged.items():
                 target = folder / name
