@@ -15,7 +15,7 @@ from .errors import GeocodingError
 from . import yandex_maps as ym
 
 _HOST = "yandex.ru"
-_OBJECT = re.compile(r"/maps/(house|geo|org)/[^/?#]+(?:/[^/?#]+)*/?\Z")
+_OBJECT = re.compile(r"/maps/(?:[0-9]+/[^/?#]+/)?(house|geo|org)/[^/?#]+(?:/[^/?#]+)*/?\Z")
 _EMPTY = re.compile(r"(?:по вашему запросу\s+)?ничего не найдено", re.I)
 _BLOCKED = re.compile(r"captcha|showcaptcha", re.I)
 
@@ -31,7 +31,7 @@ def _maps_url(raw: str) -> bool:
 
 def _object_url(raw: str, *, base: str = "https://yandex.ru/maps/") -> str | None:
     try:
-        if not raw or "\\" in raw or any(ord(c) < 32 for c in raw):
+        if not isinstance(raw, str) or not raw or len(raw) > 2048 or "\\" in raw or any(ord(c) < 32 for c in raw):
             return None
         full = urljoin(base, raw)
         if not _maps_url(full):
@@ -45,6 +45,11 @@ def _object_url(raw: str, *, base: str = "https://yandex.ru/maps/") -> str | Non
         return urlunsplit(("https", _HOST, url.path.rstrip("/"), "", ""))
     except (ValueError, TypeError):
         return None
+
+
+def _kind(ref: str) -> str:
+    match = _OBJECT.fullmatch(urlsplit(ref).path)
+    return match[1] if match else "unknown"
 
 
 def _check_page(page):
@@ -75,8 +80,9 @@ def _card(page) -> ProviderCard:
     subtitle = subtitle_el.inner_text().strip() if subtitle_el is not None else ""
     if _object_url(page.url) != ref:
         raise GeocodingError("extraction", "card changed during extraction")
-    return ProviderCard(title, subtitle, urlsplit(ref).path.startswith("/maps/house/"),
-                        lat, lon, ref)
+    kind = _kind(ref)
+    return ProviderCard(title, subtitle, kind == "house", lat, lon, ref,
+                        "house" if kind == "house" else "organization" if kind == "org" else "unknown")
 
 
 def _snippet(element, page_url) -> Snippet:
@@ -102,7 +108,7 @@ def _snippet(element, page_url) -> Snippet:
     except Exception:
         links.clear()
     token = next(iter(links)) if len(links) == 1 else None
-    house = bool(token and urlsplit(token).path.startswith("/maps/house/"))
+    house = bool(token and _kind(token) == "house")
     # No truncation of text into apparent exact evidence. The validator
     # treats overlong provider fields as unresolved.
     return Snippet(title, subtitle, token, house)
