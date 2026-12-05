@@ -32,7 +32,7 @@ MAX_STOPS = 200
 MAX_ACTIVE_DRAFTS = 20
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
 MAX_RESULT_BYTES = 64 * 1024
-MAX_DRAFT_BYTES = 16 * 1024 * 1024
+MAX_DRAFT_BYTES = 32 * 1024 * 1024
 RETRY_ROWS = frozenset({"pending", "not_found", "technical_error"})
 ROW_STATES = RETRY_ROWS | {"accepted", "review", "rejected"}
 STATES = frozenset({"parsed", "geocoding", "needs_review", "ready",
@@ -104,6 +104,8 @@ def _load(folder, owner, *, check_expiry=True):
         raise DraftNotFound() from None
     if (state.get("schema_version") != SCHEMA_VERSION or state.get("state") not in STATES
             or state.get("owner") != owner or state.get("source_digest") != _digest(state["source"])
+            or type(state.get("revision")) is not int or state["revision"] < 0
+            or any(state.get(key) != meta.get(key) for key in ("date", "depart", "end"))
             or state.get("total") != len(state["source"]) or len(state["source"]) > MAX_STOPS
             or state["total"] != len(state["rows"])):
         raise DraftConflict("Invalid persisted draft")
@@ -192,7 +194,7 @@ def create_draft(c, root: Path, owner: str, payload: bytes, suffix: str,
                 now = time.time()
                 state = {"schema_version": SCHEMA_VERSION, "owner": owner,
                          "created_at": now, "expires_at": now + TTL_SECONDS,
-                         "state": "parsed", "phase": "geocode", "retryable": True,
+                         "state": "parsed", "phase": "geocode", "retryable": True, "revision": 0,
                          "reason_codes": [], "policy_stamp": _policy_stamp(c),
                          "dictionary_version": None, "dictionary_set": False,
                          "date": day, "depart": depart, "end": end,
@@ -310,13 +312,22 @@ def _close_client(obj):
             log_event("draft.client.close.failed", level=40, exc_info=True)
 
 
-def geocode_draft(c, folder, owner):
+def _is_replay(state, revision):
+    if type(revision) is not int or revision < 0 or revision > state["revision"]:
+        raise DraftConflict("Invalid draft revision")
+    return revision < state["revision"]
+
+
+def geocode_draft(c, folder, owner, revision):
     with route_lock(folder):
         state = _load(folder, owner)
+        if _is_replay(state, revision):
+            return state
         if state["state"] in ("ready", "completed") or state["phase"] in ("parse", "routing"):
             return state
         _check_stamp(c, state)
         targets = [i for i, row in enumerate(state["rows"]) if row["status"] in RETRY_ROWS]
+        state["revision"] += 1
         if not targets:
             # A worker may have died after its final row checkpoint but before
             # publishing the aggregate state. Recover without a provider call.
@@ -396,10 +407,10 @@ def _depot(c, state, owner):
             _close_client(geocoder)
 
 
-def finalize_draft(c, folder, owner):
+def finalize_draft(c, folder, owner, revision):
     with route_lock(folder):
         state = _load(folder, owner)
-        if state["state"] == "completed":
+        if _is_replay(state, revision) or state["state"] == "completed":
             return state
         if state["state"] != "ready" and not (state["phase"] == "routing"
                                                 and state["state"] in ("routing", "failed")):
@@ -407,6 +418,7 @@ def finalize_draft(c, folder, owner):
         _check_stamp(c, state)
         stops = _admitted_stops(c, state)
         state.update(state="routing", phase="routing", retryable=True, reason_codes=[])
+        state["revision"] += 1
         _save(folder, state)
         router = None
         try:
