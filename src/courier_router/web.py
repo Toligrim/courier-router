@@ -2177,7 +2177,8 @@ def _draft_history(user: str) -> str:
         return ""
     items = []
     for folder in root.iterdir():
-        if not folder.name.isalnum() or not (folder / "draft.json").is_file():
+        if (not folder.name.isalnum() or not (folder / "draft.json").is_file()
+                or (folder / "route.json").exists()):
             continue
         try:
             state = drafts.read_draft(folder, user)
@@ -2212,12 +2213,15 @@ def _draft_page(user: str, run_id: str, state: dict) -> str:
             f' <span class="muted">{html.escape(reasons)}</span></li>'
         )
     phase = state["phase"]
+    revision_field = f'<input type="hidden" name="revision" value="{state["revision"]}">'
     action = ""
     if phase == "geocode" and (retry or state["state"] in ("parsed", "geocoding", "failed")):
         action = (f'<form method="post" action="/routes/{run_id}/draft/geocode">'
+                  + revision_field +
                   '<button class="btn" type="submit">Проверить непроверенные адреса</button></form>')
     if state["state"] == "ready" or phase == "routing" and state["state"] in ("failed", "routing"):
         action = (f'<form method="post" action="/routes/{run_id}/draft/finalize">'
+                  + revision_field +
                   '<button class="btn" type="submit">Рассчитать маршрут</button></form>')
     if phase == "parse":
         summary = "Файл сохранён, но таблица не разобрана. Число заказов не установлено. Загрузите исправленный файл."
@@ -2775,8 +2779,16 @@ def create_app(session_secret: str | None = None) -> FastAPI:
         if folder is None:
             return HTMLResponse("Черновик не найден", status_code=404)
         try:
+            form = await request.form()
+            raw = form.get("revision")
+            revision = int(raw)
+            if set(form) != {"revision"} or len(form.getlist("revision")) != 1 or str(revision) != raw or revision < 0:
+                raise ValueError("Invalid draft revision")
+        except (ValueError, TypeError):
+            return HTMLResponse("Некорректная версия черновика", status_code=400)
+        try:
             with log_context(run_id=run_id):
-                state = await run_in_threadpool(action, Config(), folder, user)
+                state = await run_in_threadpool(action, Config(), folder, user, revision)
         except Exception as exc:
             return _draft_error(exc)
         target = f"/routes/{run_id}" if state["state"] == "completed" else f"/routes/{run_id}/draft"
