@@ -592,10 +592,30 @@ numbered-settlement-conflict, wrong-region → rejected).
 Дополнительные случаи: критичные missing, неполные/различные номера,
 несовпадающие роли, подмножества слов, противоречия provider,
 неоднозначность, источники evidence, ошибки поиска, known typo,
-GAR correction, diagnostics privacy. 79 новых тестов (прогноз);
-полный разрешённый suite ожидается 719 PASS/7 XFAIL/17 deselected,
-не фактический результат до exact-SHA прогона. Legacy XFAIL не
-объявлять исправленными в действующем pipeline до его переключения.
-Live проверка конвенций title/subtitle и производительности — COD-115;
-ranking, fallback query, route permission и cache migration остаются
-COD-102/103/109.
+GAR correction, diagnostics privacy.
+
+Фактический offline-прогон exact SHA
+`93beefb4d6529f42bb3dc72e99db989f4c046a8a` (base
+`30350d54a48ef3184d0f116f6bbf2b3ba45b33e9`):
+79 PASS COD-101, 181 PASS parser/GAR/dictionary/FNS/diagnostics,
+27 PASS/4 XFAIL COD-95 legacy contract, полный разрешённый suite
+719 PASS/7 XFAIL/17 deselected, 0 FAIL/XPASS. git diff --check,
+pip check и compileall PASS; все exit codes 0. ARM64 CPython 3.13.14,
+Bubblewrap --unshare-net по отчёту агента; три известные
+Starlette/httpx deprecation warnings. В 31 V2 сценарии 11 verified,
+6 review, 14 rejected, 0 расхождений с контрактом.
+
+Независимо проверены SHA-256 ZIP и всех 31 файлов его manifest,
+отдельный отчёт, SHA-256 восьми изменённых исходных файлов, 39/39
+dependency pins, 131 reason-code enum parity, JUnit counts, 31 ID и
+вердикты в focused/full JUnit. COD-95 fixture неизменён. Артефакты
+в COD-101 Resources; отдельного повторного запуска pytest на Pi
+при review не выполнялось. 17 исключённых OCR cases не покрыты
+(COD-113); число deselected подтверждается отчётом/логами, не JUnit.
+Legacy XFAIL не объявлять исправленными в действующем pipeline до
+его переключения. Никаких route outcomes V2 и live provider calls
+в этом тестировании: synthetic verdict не является разрешением
+маршрута. Live проверка конвенций title/subtitle и производительности
+— COD-115; ranking, fallback query, route permission и cache migration
+остаются COD-102/103/109. До интеграции не активировать V2 verdict
+в обход отдельной проверки координат и policy.
