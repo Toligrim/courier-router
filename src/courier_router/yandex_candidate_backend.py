@@ -71,13 +71,14 @@ def _card(page) -> ProviderCard:
     if _object_url(page.url) != ref:
         raise GeocodingError("extraction", "card changed during extraction")
     title_el = page.query_selector(ym._TITLE_SEL)
-    if title_el is None:
-        raise GeocodingError("extraction", "missing card title")
+    if title_el is None or not title_el.is_visible():
+        raise GeocodingError("extraction", "missing visible card title")
     title = title_el.inner_text().strip()
     if not title:
         raise GeocodingError("extraction", "empty card title")
     subtitle_el = page.query_selector(ym._SUB_SEL)
-    subtitle = subtitle_el.inner_text().strip() if subtitle_el is not None else ""
+    subtitle = (subtitle_el.inner_text().strip()
+                if subtitle_el is not None and subtitle_el.is_visible() else "")
     if _object_url(page.url) != ref:
         raise GeocodingError("extraction", "card changed during extraction")
     kind = _kind(ref)
@@ -130,7 +131,8 @@ class YandexCandidateBackend:
             except Exception:
                 _check_page(page)
                 body = page.locator("body").inner_text(timeout=2000)
-                if _EMPTY.search(body) and not page.query_selector_all(ym._SNIPPET_SEL):
+                if (_EMPTY.search(body) and not page.query_selector_all(ym._SNIPPET_SEL)
+                        and page.query_selector(ym._TITLE_SEL) is None):
                     return SearchBatch()
                 raise
             _check_page(page)
