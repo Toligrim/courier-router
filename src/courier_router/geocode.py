@@ -559,6 +559,20 @@ def validate_yandex_candidate(address: str, result, *, courier_zone: str = "", e
     return compare_address(request, parse_candidate(card), enrichment)
 
 
+def search_yandex_candidates(address: str, context, *, courier_zone: str = "", enrichment=None):
+    """Opt-in V2 candidate search, with a caller-owned browser context.
+
+    The result is a textual selection, not permission to route. Legacy V1
+    geocode(), browser lifecycle, cache and coordinate policy remain unchanged.
+    """
+    from .address_components import parse_address
+    from .candidate_search import select_candidate
+    from .yandex_candidate_backend import YandexCandidateBackend
+
+    return select_candidate(parse_address(address, courier_zone),
+                            YandexCandidateBackend(context), enrichment)
+
+
 class YandexMapsGeocoder:
     """Primary geocoder using the same Yandex Maps lookup as the cross-check."""
 

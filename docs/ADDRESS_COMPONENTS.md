@@ -619,3 +619,141 @@ Legacy XFAIL не объявлять исправленными в действ�
 — COD-115; ranking, fallback query, route permission и cache migration
 остаются COD-102/103/109. До интеграции не активировать V2 verdict
 в обход отдельной проверки координат и policy.
+
+
+## COD-102 — ограниченный поиск и выбор кандидатов V2 (05.12.2026)
+
+[`candidate_search.py`](../src/courier_router/candidate_search.py) —
+pure/injectable `build_queries(parts, enrichment)` и
+`select_candidate(request, backend, enrichment)`. Адаптер
+`search_yandex_candidates(address, context, ...)` в geocode.py и
+[`yandex_candidate_backend.py`](../src/courier_router/yandex_candidate_backend.py)
+используют переданный вызывающей стороной Chromium context. Search version 1,
+resolver version 8, parser version 2. Старые `lookup_batch`, `geocode()`,
+кэш и действующий resolver v7 не переключены. Политика допуска маршрута
+не реализуется в этой задаче.
+
+### Поисковые строки
+
+Primary формируется только из однозначных распознанных обязательных
+region/settlement/street/house и сохранённых дополнительных географических
+компонентов. Round-trip parse/render обязан сохранять географическую
+проекцию. Не передаются квартиры, офисы, подъезды, этажи, примечания,
+курьерская зона или unresolved-фрагменты. Противоречивый запрос
+отклоняется до вызова провайдера; неполный или неподдерживаемый —
+review без запроса. Для supported street correction применяется
+действующая политика COD-101, без самостоятельной fuzzy-подстановки.
+
+Не более одного fallback: удалить один мкр, иначе одну территорию,
+только при полной независимой обязательной географии. Не удалять СНТ,
+район, остальные areas и модификаторы дома. Не делать последовательное
+снятие нескольких ограничений. SearchQuery хранит исходное evidence
+исключённого контекста и версии. Fallback разрешён после полного
+primary без verified; при ошибке, неполном переборе или verified
+primary не запускается. Открытая карточка всегда сравнивается с
+оригинальным request, а не с сокращённой строкой поиска. Отсутствие
+удалённого мкр/тер остаётся review, другой мкр/тер — rejected.
+
+### Лимиты и ранжирование
+
+Предлагаемые консервативные defaults, подлежат проверке COD-115:
+
+| Ограничение на адрес | Значение |
+|---|---:|
+| Поисковые запросы | максимум 2 (primary + fallback) |
+| Читаемые snippets на выдачу | максимум 12 |
+| Открытия primary | максимум 4 |
+| Открытия fallback | максимум 2 |
+| Всего дополнительных открытий | максимум 6 |
+| Cooperative wall budget | 60 с |
+| Повтор при timeout/blocked | 0 |
+
+Прямая карточка извлекается в рамках поискового запроса, не считается
+дополнительным открытием. Ранжирование snippets: меньше явных конфликтов,
+больше совпадений обязательных компонентов, больше всех совпадений,
+house hint, исходный индекс как детерминированный tie-break только
+порядка открытия. Пустые/неполные snippets остаются в пределах бюджета.
+Snippet score, позиция в выдаче и hint не дают verified. Даже при
+найденном точном доме проверяются остальные доступные кандидаты в пределах
+бюджета. Не считать неполную выдачу доказанно полной; если список
+обрезан/не просмотрен полностью в пределах бюджета — review.
+60 с проверяются до и после вызовов; поздний результат не подтверждается.
+Это не жёсткое прерывание уже начавшейся браузерной операции;
+индивидуальные таймауты и lifecycle/retry — COD-110.
+
+### Карточки, выбор, диагностика
+
+Один поисковый запрос/дополнительное открытие — новая страница
+в переданном context, обязательное закрытие страницы. Для открытия
+используется только однозначная HTTPS-ссылка на объект yandex.ru/maps
+(house/geo/org, в том числе с префиксом города); не использовать
+произвольные ссылки, query/fragment или устаревшие DOM handles.
+Если такой ссылки нет, либо карточка перенаправлена на другой объект,
+результат technical_error. Не подставлять title/subtitle из snippet,
+не использовать координаты центра карты. Реальная совместимость
+с DOM, ссылками и URL-конвенциями Яндекса пока не доказана.
+До live-проверки только явная /house/ карточка считается house;
+/org/ — организация; /geo/ без доказательства типа остаётся unknown,
+не автоматически домом. Новое поле ProviderCard.object_kind отделяет
+явно non-house от неизвестного типа.
+
+Только один уникальный verified и отсутствие других возможных домов,
+непроверенных кандидатов и ошибок → selected. Два различных verified,
+либо verified + неполный потенциальный дом → review без selected;
+порядок выдачи не разрешает неоднозначность. Явно организация/улица
+не конкурируют как дом; неизвестный тип может конкурировать.
+Повторы объединяются только при совпадении stable ref, title/subtitle,
+типа и конечных координат; тот же ref с иными данными остаётся
+альтернативой. Все проверенные конфликтные карточки → rejected;
+подтверждённая пустая выдача → not_found; ошибка extraction/timeout/
+blocked → technical_error даже после обнаружения одного verified.
+Не считать ошибку пустой выдачей и не обходить CAPTCHA.
+Selected здесь означает текстовую проверку адреса в рамках ограниченного
+поиска; координатные guards и решение о маршруте — отдельный COD-103.
+Глобальная полнота выдачи не гарантируется.
+
+SelectionResult хранит приватные карточки/вердикты/альтернативы, безопасный
+Trace (kind, phase, status, rank, snippet index, reason codes, elapsed_ms),
+search_count, open_count, incomplete, total elapsed_ms. Не логировать
+полные объекты SearchQuery/SelectionResult или evidence. Новые reason
+codes добавлены в REASON_CODES и JSON Schema; никаких новых публичных
+логов с адресами или координатами. Synthetic fake latency не доказывает
+реальную производительность; собирать live метрики в COD-115.
+
+### Приёмка и границы
+
+`tests/test_cod102_candidate_search.py`: mock backend и fake browser;
+неверный первый/верный второй, ошибка при открытии после verified,
+два равнозначных дома, неполная выдача, организация/unknown,
+compound house, direct card, неполный subtitle, fallback с исходным
+контекстом, приватность, лимиты, timeout/blocked, безопасные ссылки,
+fresh-page extraction, late result; 9-case JUnit selection/latency
+matrix. Existing COD-95 contract и V1 strict XFAIL сохраняются.
+Фактический offline-прогон exact SHA
+`16c4b4bcf6e882aebb3785fbfaa12f67e17c771c` на base
+`27a94d9f718a2922f9b5497d381c3202d8039066`:
+75 PASS COD-102, 260 PASS regressions, COD-95 legacy contract
+27 PASS/4 XFAIL; full permitted 794 PASS/7 XFAIL/17 deselected,
+0 неожиданных FAIL/XPASS. git diff --check, pip check, compileall PASS
+по отчёту; все exit codes 0. ARM64 CPython 3.13.14, Bubblewrap
+--unshare-net. Независимо сверены 36 SHA-256 manifest entries,
+отдельный отчёт, все 8 файлов GitHub, 39 dependency pins, 138 reason
+codes и четыре JUnit. Все девять selection cases в focused/full
+JUnit соответствуют контракту; fake elapsed 0–5 ms не является
+реальной latency провайдера. 17 deselected по отчёту (COD-113).
+Повторный независимый запуск Python-тестов не выполнялся.
+
+**Activation blocker (review 05.12.2026):** существующий opt-in
+backend определяет SearchBatch.complete по числу DOM nodes после
+появления первого видимого результата. Это ещё не доказательство
+завершённой загрузки или отсутствия дополнительных кандидатов.
+Нельзя активировать V2 до реализации bounded readiness/completeness
+(COD-110), включая delayed second candidate, virtualized/paginated
+list, direct/empty response, единый объект для title/subtitle/coords,
+identity и hard deadline/cleanup. Неустановленная полнота должна
+давать complete=False/review либо technical_error без selected
+и negative cache. Реальная совместимость и latency остаются
+обязательными live gates COD-115 на согласованных данных и квотах.
+Route policy COD-103 и versioned cache COD-109 остаются отдельными.
+Offline acceptance относится к алгоритму и fake-browser контракту,
+не разрешает включение текущего backend.

@@ -37,6 +37,7 @@ class ProviderCard:
     lat: float | None = None
     lon: float | None = None
     provider_ref: str | None = None
+    object_kind: Literal["house", "organization", "street", "unknown"] = "unknown"
 
 
 @dataclass(frozen=True)
