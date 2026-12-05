@@ -462,3 +462,21 @@ def test_bad_object_type_is_technical_not_verified():
     card = replace(house(), object_kind="organization")
     result = run(ADDRESS, FakeBackend([SearchBatch(direct=card)]))
     assert result.status == "technical_error" and not result.candidates
+
+
+def test_late_provider_result_never_selected(monkeypatch):
+    from courier_router import candidate_search as search
+    now = [0.0]
+    monkeypatch.setattr(search, "monotonic", lambda: now[0])
+    backend = FakeBackend([])
+
+    def slow_search(query):
+        backend.queries.append(query)
+        now[0] = search.MAX_SELECTION_SECONDS + 1
+        return SearchBatch(direct=house())
+
+    backend.search = slow_search
+    result = run(ADDRESS, backend)
+    assert result.status == "technical_error" and "timeout" in result.reason_codes
+    assert result.search_count == 1 and not result.candidates
+    assert result.elapsed_ms == 61000
