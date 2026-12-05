@@ -2215,11 +2215,12 @@ def _draft_page(user: str, run_id: str, state: dict) -> str:
     phase = state["phase"]
     revision_field = f'<input type="hidden" name="revision" value="{state["revision"]}">'
     action = ""
-    if phase == "geocode" and (retry or state["state"] in ("parsed", "geocoding", "failed")):
+    if phase == "geocode" and state["retryable"] and (retry or state["state"] in ("parsed", "geocoding", "failed")):
         action = (f'<form method="post" action="/routes/{run_id}/draft/geocode">'
                   + revision_field +
                   '<button class="btn" type="submit">Проверить непроверенные адреса</button></form>')
-    if state["state"] == "ready" or phase == "routing" and state["state"] in ("failed", "routing"):
+    if state["state"] == "ready" or (phase == "routing" and state["retryable"]
+                                     and state["state"] in ("failed", "routing")):
         action = (f'<form method="post" action="/routes/{run_id}/draft/finalize">'
                   + revision_field +
                   '<button class="btn" type="submit">Рассчитать маршрут</button></form>')
@@ -2229,6 +2230,8 @@ def _draft_page(user: str, run_id: str, state: dict) -> str:
         summary = f"Всего заказов: {total}. Допущено: {accepted}. Не допущено: {total - accepted}."
     if phase != "parse" and any(row["status"] in ("review", "rejected") for row in rows):
         summary += " Неподтверждённые или конфликтующие адреса блокируют расчёт. Интерфейс подтверждения ещё не включён."
+    if state["state"] == "failed" and phase != "parse" and not state["retryable"]:
+        summary += " Изменился контекст проверки. Нужен новый импорт."
     body = f"""<section class="card">
 <h1>Черновик маршрута</h1>
 <p>{html.escape(_DRAFT_LABELS[state["state"]])}</p>
