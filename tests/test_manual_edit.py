@@ -149,3 +149,15 @@ def test_restore_route_reverts_manual_edits(run_folder):
     assert [v["stop"]["source_row"] for v in route["visits"]] == [1, 2, 3]
     assert not (run_folder / "route.original.json").exists()
     assert (run_folder / "itinerary.txt").read_text() == "original itinerary"
+
+
+@pytest.mark.parametrize("bad", [(55.75, 37.62), (float("nan"), 30), (60, float("inf")), (None, 30)])
+def test_invalid_manual_coordinate_rejected_before_alias_or_router(run_folder, monkeypatch, bad):
+    store = _StubStore()
+    before = (run_folder / "route.json").read_bytes()
+    monkeypatch.setattr(cli, "get_router", lambda c: pytest.fail("invalid manual point must not route"))
+    with pytest.raises(RuntimeError):
+        cli.recompute_route(cli.Config(), run_folder, order_rows=[1, 2, 3], deleted_rows=set(),
+                            coord_overrides={1: (60, 30), 2: bad}, store=store)
+    assert store.aliases == {}
+    assert (run_folder / "route.json").read_bytes() == before

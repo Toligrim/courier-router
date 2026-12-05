@@ -26,6 +26,11 @@ class Config:
     depot_lon: str = os.getenv("DEPOT_LON", "")
     default_service_min: int = int(os.getenv("DEFAULT_SERVICE_MIN", "10"))
     solver_time_limit_sec: int = int(os.getenv("SOLVER_TIME_LIMIT_SEC", "8"))
+    # Единая прямоугольная зона допустимых координат (СПб/ЛО).
+    region_min_lat: float = float(os.getenv("REGION_MIN_LAT", "58.2"))
+    region_max_lat: float = float(os.getenv("REGION_MAX_LAT", "61.7"))
+    region_min_lon: float = float(os.getenv("REGION_MIN_LON", "26.5"))
+    region_max_lon: float = float(os.getenv("REGION_MAX_LON", "36.5"))
     # Второй источник координат: Яндекс Карты через headless-браузер (нужен playwright + chromium).
     yandex_crosscheck: bool = os.getenv("YANDEX_CROSSCHECK", "0").strip().lower() in {"1", "true", "yes", "on"}
     # Расхождение DaData↔Яндекс больше этого (метры) → берём координаты Яндекса и помечаем на сверку.

@@ -23,6 +23,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from .cli import cmd_plan, recompute_route, restore_route
 from .config import Config
+from .route_policy import RoutePolicy
 from .geocode import strip_apartment
 from .parsing import normalize_phone, phone_dial_digits
 from .pdf_converter import convert_pdf_to_xlsx
@@ -2159,7 +2160,7 @@ def _home_page(user: str, error: str = "") -> str:
         </select>
       </div>
     </div>
-    <label class="check-row"><input type="checkbox" name="allow_low_confidence" value="1">Разрешить точки с низкой точностью геокодирования</label>
+    <p>Неподтверждённые адреса требуют проверки; общий допуск отключён.</p>
     <div class="toolbar"><button class="btn" id="build-submit" type="submit" disabled>Построить маршрут</button></div>
   </form>
 </section>
@@ -2574,22 +2575,25 @@ def create_app(session_secret: str | None = None) -> FastAPI:
         except Exception:
             return HTMLResponse("Некорректный запрос", status_code=400)
 
+        c = Config()
         try:
+            policy = RoutePolicy.from_config(c)
             order_rows = [int(x) for x in (body.get("order") or [])]
             deleted_rows = {int(x) for x in (body.get("deleted") or [])}
             coord_overrides: dict[int, tuple[float, float]] = {}
             for row, pair in (body.get("coords") or {}).items():
-                lat, lon = float(pair[0]), float(pair[1])
-                if not (55.0 <= lat <= 63.0 and 25.0 <= lon <= 40.0):
-                    return HTMLResponse(f"Координата вне региона: {lat}, {lon}", status_code=400)
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    raise ValueError("invalid coordinate pair")
+                lat, lon = pair
+                if policy.coordinate_reason(lat, lon):
+                    return HTMLResponse("Недопустимая координата или точка вне региона", status_code=400)
                 coord_overrides[int(row)] = (lat, lon)
-        except (TypeError, ValueError, IndexError):
+        except (TypeError, ValueError, IndexError, AttributeError):
             return HTMLResponse("Некорректные данные правки", status_code=400)
 
         if not order_rows:
             return HTMLResponse("Пустой порядок точек", status_code=400)
 
-        c = Config()
         store = Storage(c.db_path)
         try:
             await run_in_threadpool(

@@ -17,6 +17,7 @@ from .address_dictionary import AddressDictionary, NORMALIZER_VERSION
 from .diagnostics import (configure_logging, log_event, log_context, stage, correlation,
                           error_reason, reason_codes, safe_fields, write_diagnostic_report, write_private_json)
 from .errors import GeocodingError, TableError
+from .route_policy import RoutePolicy, legacy_decision, manual_decision
 
 
 def minutes(s: str) -> int:
@@ -60,11 +61,18 @@ def maybe_llm_clean(c: Config, address: str, district: str) -> str:
 
 
 def depot(c: Config, geocoder=None):
-    if c.depot_lat and c.depot_lon:
-        return GeoPoint(float(c.depot_lat), float(c.depot_lon), "config", c.depot_address, "verified", 1.0)
+    if c.depot_lat or c.depot_lon:
+        try:
+            point = GeoPoint(float(c.depot_lat), float(c.depot_lon), "config", c.depot_address, "verified", 1.0)
+        except (ValueError, TypeError):
+            raise GeocodingError("invalid_coordinates", "Некорректные координаты депо") from None
+        _require_route_geo(c, point, explicit_manual=True)
+        return point
     if geocoder is None:
         geocoder = get_geocoder(c)
-    return geocoder.geocode(c.depot_address, "")
+    point = geocoder.geocode(c.depot_address, "")
+    _require_route_geo(c, point)
+    return point
 
 
 def route_geometry(router, coords):
@@ -146,6 +154,7 @@ def cmd_alias(args):
         return 0
     if args.lat is None or args.lon is None:
         raise RuntimeError("Нужны --lat и --lon (или --list / --delete)")
+    _require_manual(c, args.lat, args.lon)
     store.put_alias(args.address, args.district, args.lat, args.lon,
                     normalized_address=args.normalized or args.address, note=args.note or "")
     print(f"Закреплено: {args.address!r} -> {args.lat:.6f},{args.lon:.6f}")
@@ -160,6 +169,20 @@ def _resolver_meta(geo) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _require_manual(c, lat, lon):
+    decision = manual_decision(RoutePolicy.from_config(c), lat, lon)
+    if not decision.allowed:
+        raise GeocodingError(decision.reason_codes[0], "Недопустимая ручная координата")
+
+
+def _require_route_geo(c, geo, *, explicit_manual=False, requires_review=False, row=None):
+    decision = legacy_decision(RoutePolicy.from_config(c), geo, explicit_manual=explicit_manual,
+                               requires_review=requires_review)
+    if not decision.allowed:
+        prefix = f"Строка {row}: " if row is not None else ""
+        raise GeocodingError(decision.reason_codes[0], prefix + "Точка не допущена в маршрут")
+
+
 def _flag_coord(s, note: str, r: dict | None = None) -> None:
     """Единственный сигнал «эту координату стоит проверить»: coord_status + одна
     короткая фраза coord_note. В s.warnings ничего не дублируем, имя адреса не трогаем."""
@@ -169,6 +192,7 @@ def _flag_coord(s, note: str, r: dict | None = None) -> None:
         r["coord_status"] = "review"
         r["coord_note"] = note
         r["requires_review"] = True
+        r["policy_reason_codes"] = ["policy_review_required"]
 
 
 def _clear_coord_flag(s, r: dict | None = None) -> None:
@@ -230,14 +254,13 @@ def _stop_diagnostic(s, source, outcome, extra_reason=None, *, geocoder=None):
     if extra_reason:
         reasons.append(extra_reason)
     if geo is not None and outcome in {"accepted", "review"}:
-        if geo.confidence < 0.90:
+        confidence = getattr(geo, "confidence", None)
+        if isinstance(confidence, (int, float)) and confidence < 0.90:
             reasons.append("low_confidence")
         if geo.precision not in {"exact", "nearest_house", "house", "number", "verified"}:
             reasons.append("coarse_precision")
-        if not (58.2 <= geo.lat <= 61.7 and 26.5 <= geo.lon <= 36.5):
-            reasons.append("outside_expected_area")
-        if resolver.get("status") == "strong_mismatch" or "outside_expected_area" in reasons:
-            reasons.append("override_allowed")
+        if outcome == "review":
+            reasons.append("policy_review_required")
     candidates = resolver.get("candidates")
     return safe_fields({
         "source_row": s.source_row, "source": source, "outcome": outcome,
@@ -265,6 +288,11 @@ def _record_stop(rows, s, source, outcome, reason=None, *, geocoder=None):
 
 
 def geocode_stops(c, stops, store, allow_low_confidence=False, *, geocoder=None, diagnostic_rows=None):
+    """Collect provider/diagnostic rows. Review is not authorization for routing.
+
+    allow_low_confidence is a compatibility no-op; _cmd_plan enforces admission
+    after the reports have been written.
+    """
     g = geocoder if geocoder is not None else get_geocoder(c)
     report = []
     get_alias = getattr(store, "get_alias", None)
@@ -312,35 +340,27 @@ def geocode_stops(c, stops, store, allow_low_confidence=False, *, geocoder=None,
 
             resolver = _resolver_meta(s.geo)
             resolver_status = resolver.get("status")
-            if resolver_status == "strong_mismatch":
-                candidate_values = [x.get("value") for x in resolver.get("candidates", []) if x.get("value")]
-                hint = f" Лучшие варианты: {'; '.join(candidate_values[:3])}" if candidate_values else ""
-                s.warnings.append("Сильное расхождение исходного и найденного адреса")
-                if not allow_low_confidence:
-                    failure_reason = "strong_mismatch"
-                    _forget_rejected_yandex(store, s.geo)
-                    found_address = resolver.get("yandex_title") or s.geo.normalized_address
-                    raise RuntimeError(
-                        f"Строка {s.source_row}: найденный адрес сильно расходится с исходным. "
-                        f"Исходный: {_yandex_query(s.address_raw)!r}. Найдено: {found_address!r}.{hint}"
-                    )
+            decision = legacy_decision(RoutePolicy.from_config(c), s.geo,
+                                       explicit_manual=source == "alias",
+                                       requires_review=(getattr(s, "coord_status", "ok") == "review"
+                                                        or "+" in source))
+            if decision.status == "rejected":
+                failure_reason = decision.reason_codes[0]
+                _forget_rejected_yandex(store, s.geo)
+                if failure_reason == "strong_mismatch":
+                    # Keep provider evidence in the private CLI exception only;
+                    # user_error and structured logs deliberately redact the text.
+                    title = resolver.get("yandex_title")
+                    detail = f" Найдено: {title[:1024]!r}." if isinstance(title, str) and title else ""
+                    raise RuntimeError(f"Строка {s.source_row}: найденный адрес сильно расходится с исходным.{detail}")
+                if failure_reason == "outside_expected_area":
+                    raise RuntimeError(f"Строка {s.source_row}: геокодер вернул точку вне СПб/Ленобласти")
+                raise GeocodingError(failure_reason, f"Строка {s.source_row}: недопустимая точка")
 
-            outside_expected_area = not (58.2 <= s.geo.lat <= 61.7 and 26.5 <= s.geo.lon <= 36.5)
-            if outside_expected_area:
-                s.warnings.append("Координата находится вне ожидаемой зоны СПб/Ленобласти")
-                if not allow_low_confidence:
-                    failure_reason = "outside_expected_area"
-                    _forget_rejected_yandex(store, s.geo)
-                    raise RuntimeError(
-                        f"Строка {s.source_row}: геокодер вернул точку вне СПб/Ленобласти: "
-                        f"{s.geo.lat}, {s.geo.lon}"
-                    )
-
-            # resolver_status == "review" при точном доме и высокой уверенности — это лишь
-            # «несколько похожих подсказок», координата надёжная: не показываем ничего.
+            outside_expected_area = False
             house_level = s.geo.precision in {"exact", "nearest_house", "house", "number", "verified"}
             coarse = not house_level
-            requires_review = (s.geo.confidence < 0.90 or coarse or resolver_status == "strong_mismatch")
+            requires_review = decision.status == "review"
             if requires_review and getattr(s, "coord_status", "ok") != "review":
                 if coarse:
                     level = {"street": "улицы", "settlement": "посёлка",
@@ -351,7 +371,7 @@ def geocode_stops(c, stops, store, allow_low_confidence=False, *, geocoder=None,
 
             # Cache only after all blocking validation has passed. This prevents a failed
             # route build from poisoning subsequent runs with the rejected coordinate.
-            if not cache_valid:
+            if not cache_valid and source != "alias" and "+" not in source:
                 store.put_geocode(s.address_raw, s.district, s.geo)
 
             log_event("geocoder.stop.completed", source_row=s.source_row, source=source,
@@ -363,6 +383,7 @@ def geocode_stops(c, stops, store, allow_low_confidence=False, *, geocoder=None,
                 "normalized": s.geo.normalized_address, "lat": s.geo.lat, "lon": s.geo.lon,
                 "precision": s.geo.precision, "confidence": s.geo.confidence, "source": source,
                 "requires_review": requires_review,
+                "policy_reason_codes": list(decision.reason_codes),
                 "outside_expected_area": outside_expected_area,
                 "resolver_status": resolver_status,
                 "resolver_version": resolver.get("version"),
@@ -505,7 +526,7 @@ def _yandex_geopoint(c, store, address):
     y = found.get("x")
     if not isinstance(y, ym.YResult) or not y.is_house:
         return None
-    if not (58.2 <= y.lat <= 61.7 and 26.5 <= y.lon <= 36.5):
+    if RoutePolicy.from_config(c).coordinate_reason(y.lat, y.lon):
         return None
     if ym._match_score(address, y.title, y.subtitle) < 0.55:
         return None  # Яндекс нашёл не тот адрес (улица/дом не совпали)
@@ -544,16 +565,13 @@ def _yandex_crosscheck(c, stops, report, store):
         y = found.get(str(s.source_row))
         if not isinstance(y, ym.YResult):
             continue  # второй источник промолчал — координата DaData как была
-        in_area = 58.2 <= y.lat <= 61.7 and 26.5 <= y.lon <= 36.5
-        delta = haversine_m((s.geo.lat, s.geo.lon), (y.lat, y.lon))
-        r["yandex_lat"], r["yandex_lon"], r["delta_m"] = round(y.lat, 6), round(y.lon, 6), round(delta, 1)
-        if not in_area:
+        if RoutePolicy.from_config(c).coordinate_reason(y.lat, y.lon):
             _flag_coord(s, "Координата ненадёжна — проверьте адрес на карте.", r)
             continue
+        delta = haversine_m((s.geo.lat, s.geo.lon), (y.lat, y.lon))
+        r["yandex_lat"], r["yandex_lon"], r["delta_m"] = round(y.lat, 6), round(y.lon, 6), round(delta, 1)
         if delta <= warn_m:
-            # Второй независимый источник подтверждает координату — тихо снимаем пометку.
-            if getattr(s, "coord_status", "ok") == "review" and r.get("coord_source") == "dadata":
-                _clear_coord_flag(s, r)
+            # Proximity alone cannot establish missing address components.
             continue
         y_matches = ym._match_score(s.address_raw, y.title, y.subtitle) >= 0.55
         if not y.is_house or not y_matches:
@@ -607,6 +625,13 @@ def _cmd_plan(args):
             write_diagnostic_report(safe_path, diagnostic_rows.values(), complete=True)
             # Original private report remains compatible with V1 consumers.
             write_private_json(out/"geocoding-report.json", report)
+        # A diagnostic review is not route permission, irrespective of the old flag.
+        with stage("geocode", provider=c.geocoder):
+            if len(stops) != len(report) or any(s.source_row != row["row"] for s, row in zip(stops, report)):
+                raise GeocodingError("policy_unavailable_result", "Неполный отчёт геокодирования")
+            for s, row in zip(stops, report):
+                _require_route_geo(c, s.geo, explicit_manual=row["source"] == "alias",
+                                   requires_review=row["requires_review"], row=s.source_row)
         # Yandex depot lookup still needs the same open cache connection.
         with stage("depot", provider=c.geocoder):
             d = depot(c, g)
@@ -704,6 +729,14 @@ def recompute_route(c: Config, folder: Path, order_rows: list[int],
         raise RuntimeError("В маршруте не осталось ни одной точки")
 
     ordered = [_stop_from_json(by_row[r], c.default_service_min) for r in kept]
+    # Validate all kept points before the first alias write. Transactional
+    # edits and persistent confirmation provenance remain COD-105/108.
+    for s in ordered:
+        if s.source_row in coord_overrides:
+            _require_manual(c, *coord_overrides[s.source_row])
+        else:
+            _require_route_geo(c, s.geo, explicit_manual=s.geo.provider in ("alias", "manual"),
+                               requires_review=s.coord_status != "ok", row=s.source_row)
     for s in ordered:
         if s.source_row in coord_overrides:
             lat, lon = coord_overrides[s.source_row]
@@ -831,7 +864,7 @@ def build_parser():
     plan.add_argument("--output", required=True)
     plan.add_argument(
         "--allow-low-confidence", action="store_true",
-        help="Явно разрешить сильные расхождения адресов и координаты вне ожидаемой зоны",
+        help="Устаревший флаг (не влияет на допуск координат)",
     )
     plan.set_defaults(func=cmd_plan)
     return p
