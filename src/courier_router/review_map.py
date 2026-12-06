@@ -36,6 +36,14 @@ class ReviewMap:
     def has_streets(self):
         return self.png is not None
 
+    @property
+    def marker_x(self):
+        return _world(self.lat, self.lon)[0] - self.left
+
+    @property
+    def marker_y(self):
+        return _world(self.lat, self.lon)[1] - self.top
+
 
 def _world(lat, lon):
     x = (lon + 180.0) / 360.0 * WORLD
