@@ -70,7 +70,7 @@ def build_review_map(policy: RoutePolicy, lat, lon, directory: str = ""):
     if not -85.05112878 <= lat <= 85.05112878:
         return None
     x, y = _world(lat, lon)
-    left, top = x - WIDTH / 2, y - HEIGHT / 2
+    left, top = math.floor(x - WIDTH / 2), math.floor(y - HEIGHT / 2)
     fallback = ReviewMap(left, top, lat, lon, None)
     if not directory:
         return fallback
@@ -87,7 +87,7 @@ def build_review_map(policy: RoutePolicy, lat, lon, directory: str = ""):
                 tile = _read_tile(root, tx, ty)
                 if tile is None:
                     return fallback
-                canvas.paste(tile, (round(tx * TILE - left), round(ty * TILE - top)))
+                canvas.paste(tile, (tx * TILE - left, ty * TILE - top))
         stream = io.BytesIO()
         canvas.save(stream, format="PNG")
         return ReviewMap(left, top, lat, lon, base64.b64encode(stream.getvalue()).decode("ascii"))
