@@ -188,6 +188,7 @@ def test_cod107_candidate_preview_never_reuses_top_point_for_alternative(scenari
     assert "Принадлежность координат этому варианту не подтверждена" in response.text
     assert "61.123456" not in response.text and "35.123456" not in response.text
     assert "Отклонённая точка (не используется)" in response.text
+    assert "Маркер относится к исходному ответу, а не к выбранному варианту." in response.text
     assert (reviewed / "draft.json").read_bytes() == before
     assert scenario.router.calls == []
 
@@ -355,3 +356,28 @@ def test_cod107_completed_draft_review_not_editable(scenario, client):
     assert action(client, folder, "finalize", 1).status_code == 303
     assert client.get(url(folder, 1)).status_code == 409
     assert preview(client, folder, 1, revision="2", action="manual", lat="60", lon="30").status_code == 409
+
+
+def test_cod107_delete_requires_explicit_current_revision_and_whole_draft(client, reviewed):
+    target = f"/routes/{reviewed.name}/delete"
+    before = (reviewed / "draft.json").read_bytes()
+    for fields in ({}, {"delete_all": "yes", "revision": "0"},
+                   {"revision": "1"}, {"delete_all": "yes", "revision": "1", "row": "3"}):
+        assert client.post(target, data=fields, follow_redirects=False).status_code == 409
+        assert (reviewed / "draft.json").read_bytes() == before
+    assert client.post(target, data={"delete_all": "yes", "revision": "1"},
+                       follow_redirects=False).status_code == 303
+    assert not reviewed.exists()
+
+
+def test_cod107_stale_draft_delete_cannot_remove_completed_route(scenario, client):
+    folder = create(client, scenario)
+    assert action(client, folder, "geocode", 0).status_code == 303
+    assert action(client, folder, "finalize", 1).status_code == 303
+    target = f"/routes/{folder.name}/delete"
+    before = (folder / "route.json").read_bytes()
+    assert client.post(target, data={"delete_all": "yes", "revision": "1"},
+                       follow_redirects=False).status_code == 409
+    assert (folder / "route.json").read_bytes() == before
+    assert client.post(target, follow_redirects=False).status_code == 303
+    assert not folder.exists()
