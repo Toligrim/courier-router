@@ -2613,9 +2613,18 @@ def _read_itinerary(folder: Path):
         return (folder / "itinerary.txt").read_text(encoding="utf-8")
 
 
-def _delete_owned_route(folder: Path, user: str):
+def _delete_owned_route(folder: Path, user: str, confirmation=None):
     with route_lock(folder):
         if _owned_meta(folder, user) is not None:
+            if (folder / "draft.json").is_file():
+                state = drafts._load(folder, user, check_expiry=False)
+                # A stale review form cannot delete a newly completed route.
+                # Preserve the existing empty-form delete for completed routes.
+                if state["state"] == "completed":
+                    if confirmation:
+                        raise drafts.DraftConflict("Stale draft deletion")
+                elif confirmation != {"revision": str(state["revision"]), "delete_all": "yes"}:
+                    raise drafts.DraftConflict("Explicit draft deletion required")
             shutil.rmtree(folder, ignore_errors=True)
 
 
@@ -2892,8 +2901,20 @@ def create_app(session_secret: str | None = None) -> FastAPI:
         if run_id.isalnum():
             folder = _find_run_folder(user, run_id)   # уже проверяет владельца по meta.uploaded_by
             if folder is not None:
+                confirmation = None
+                if (folder / "draft.json").is_file():
+                    try:
+                        if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() == "application/x-www-form-urlencoded":
+                            confirmation = await _preview_form(request)
+                        elif request.headers.get("content-length", "0") != "0":
+                            confirmation = {"invalid": "yes"}
+                    except review_ui.PreviewError:
+                        confirmation = {"invalid": "yes"}
                 try:
-                    await run_in_threadpool(_delete_owned_route, folder, user)
+                    await run_in_threadpool(_delete_owned_route, folder, user, confirmation)
+                except drafts.DraftConflict:
+                    return _draft_private(HTMLResponse(
+                        "Подтвердите удаление всего актуального черновика.", status_code=409))
                 except RouteRecoveryRequired:
                     log_event("route.recovery.required", level=40, run_id=run_id)
                     return HTMLResponse("Маршрут требует восстановления.", status_code=503)
