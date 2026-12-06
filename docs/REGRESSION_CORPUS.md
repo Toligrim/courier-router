@@ -238,3 +238,31 @@ candidate в pinned ARM64 Bubblewrap окружении, сохранить JUni
 изменённых исходников, refs и dependency manifest. Те же 17
 legacy OCR exclusions; никаких новых исключений. Исторические результаты
 выше относятся к ранее проверенным SHA.
+
+
+## COD-107 — мобильный экран проверки адресов
+
+`tests/test_cod107_review.py` — синтетические HTTP/HTML и map regressions
+на настоящих draft/owner endpoints с fixture COD-106: все шесть заказов,
+разные статусы и причины, реальные сохранённые legacy candidates без
+выдуманных координат, локальная карта или честный fallback, не сохраняющий
+предпросмотр адреса/точки/варианта, invalid/outside coordinates и unsafe
+address, отсутствие внешних запросов, no-store/CSP/XSS escaping,
+owner/expiry/revision, запрет confirmation/pin/delete через preview,
+явное удаление всего актуального черновика и защита готового маршрута
+от stale delete. Retry сохраняет уже допущенные/конфликтные строки.
+Ошибка маршрутизации не требует повторного геокодирования.
+Default V1 path и старые тесты остаются обязательными.
+
+Отдельный browser script `scripts/check_cod107_review_browser.py`
+проверяет реальные HTTP-страницы на 320/390/430/1280 px, touch/keyboard,
+layout, preview/reload и отсутствие внешних запросов, используя
+заранее установленный Chromium (WebKit при наличии). Прогонять внутри
+Bubblewrap; сохранить JSON, версию браузера и синтетические screenshots
+по всем ширинам. Не запускать GitHub Actions, не скачивать браузеры
+или тайлы, не использовать реальные данные. Не выдавать desktop/mobile
+emulation за physical iPhone acceptance. Полное подтверждение и
+продолжение маршрута — COD-108, реальная карта и iPhone — gate COD-115.
+Никаких новых xfail/deselection; прежние 17 OCR exclusions только
+в полном разрешённом suite. Исторические результаты относятся к
+ранее проверенным SHA.

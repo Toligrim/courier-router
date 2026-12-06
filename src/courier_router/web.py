@@ -14,6 +14,7 @@ from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
+from urllib.parse import parse_qsl
 
 import uvicorn
 from fastapi import FastAPI, File, Form, Request, UploadFile
@@ -22,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.sessions import SessionMiddleware
 
 from .cli import cmd_plan, recompute_route, restore_route
-from . import drafts
+from . import drafts, review_ui
 from .config import Config
 from .route_policy import RoutePolicy
 from .route_edit import RouteRecoveryRequired, StaleRoute, route_lock, route_version, mark_done
@@ -2161,15 +2162,7 @@ def _drafts_enabled() -> bool:
     return os.getenv("WEB_DRAFTS_ENABLED", "0") == "1"
 
 
-_DRAFT_LABELS = {
-    "parsed": "Импорт завершён", "geocoding": "Проверка адресов не завершена",
-    "needs_review": "Требуется проверка адресов", "ready": "Готов к расчёту",
-    "routing": "Расчёт не завершён", "completed": "Готовый маршрут",
-    "failed": "Ошибка", "pending": "Не проверен", "accepted": "Допущен",
-    "review": "Нужно подтверждение", "rejected": "Адрес отклонён",
-    "not_found": "Не найден", "technical_error": "Ошибка поиска",
-}
-
+_DRAFT_LABELS = review_ui.LABELS
 
 def _draft_history(user: str) -> str:
     root = _user_runs_root(user)
@@ -2199,51 +2192,54 @@ def _draft_history(user: str) -> str:
     ) + "</div></section>"
 
 
+def _draft_private(response, *, nonce=""):
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    script = f"'nonce-{nonce}'" if nonce else "'none'"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'none'; img-src data:; style-src 'unsafe-inline'; "
+        f"script-src {script}; connect-src 'none'; form-action 'self'; "
+        "base-uri 'none'; frame-ancestors 'none'"
+    )
+    return response
+
+
 def _draft_page(user: str, run_id: str, state: dict) -> str:
-    rows = state["rows"]
-    accepted = sum(row["status"] == "accepted" for row in rows)
-    retry = any(row["status"] in drafts.RETRY_ROWS for row in rows)
-    total = state["total"]
-    details = []
-    for source, row in zip(state["source"], rows):
-        reasons = ", ".join(row["reason_codes"])
-        details.append(
-            f'<li>Строка {source["source_row"]}, заказ №{html.escape(str(source["order_no"]))}: '
-            f'{html.escape(_DRAFT_LABELS[row["status"]])}'
-            f' <span class="muted">{html.escape(reasons)}</span></li>'
-        )
-    phase = state["phase"]
-    revision_field = f'<input type="hidden" name="revision" value="{state["revision"]}">'
-    action = ""
-    if phase == "geocode" and state["retryable"] and (retry or state["state"] in ("parsed", "geocoding", "failed")):
-        action = (f'<form method="post" action="/routes/{run_id}/draft/geocode">'
-                  + revision_field +
-                  '<button class="btn" type="submit">Проверить непроверенные адреса</button></form>')
-    if state["state"] == "ready" or (phase == "routing" and state["retryable"]
-                                     and state["state"] in ("failed", "routing")):
-        action = (f'<form method="post" action="/routes/{run_id}/draft/finalize">'
-                  + revision_field +
-                  '<button class="btn" type="submit">Рассчитать маршрут</button></form>')
-    if phase == "parse":
-        summary = "Файл сохранён, но таблица не разобрана. Число заказов не установлено. Загрузите исправленный файл."
-    else:
-        summary = f"Всего заказов: {total}. Допущено: {accepted}. Не допущено: {total - accepted}."
-    if phase != "parse" and any(row["status"] in ("review", "rejected") for row in rows):
-        summary += " Неподтверждённые или конфликтующие адреса блокируют расчёт. Интерфейс подтверждения ещё не включён."
-    if state["state"] == "failed" and phase != "parse" and not state["retryable"]:
-        summary += " Изменился контекст проверки. Нужен новый импорт."
-    body = f"""<section class="card">
-<h1>Черновик маршрута</h1>
-<p>{html.escape(_DRAFT_LABELS[state["state"]])}</p>
-<p>{html.escape(summary)}</p>
-<p class="muted">{html.escape(", ".join(state["reason_codes"]))}</p>
-<ul>{"".join(details)}</ul>
-{action}
-<a class="btn secondary" href="/">К списку маршрутов</a>
-<form method="post" action="/routes/{run_id}/delete" onsubmit="return confirm('Удалить черновик?')">
-<button class="btn secondary" type="submit">Удалить черновик</button></form>
-</section>"""
-    return _shell("Черновик маршрута", body, user)
+    return _shell("Черновик маршрута", review_ui.dashboard(run_id, state), user,
+                  head=review_ui.head())
+
+
+def _review_response(user, run_id, state, source, row, *, proposal=None, error="", status=200):
+    nonce = secrets.token_urlsafe(24)
+    body = review_ui.detail(
+        run_id, state, source, row, RoutePolicy.from_config(Config()),
+        os.getenv("WEB_REVIEW_TILE_DIR", ""), proposal=proposal, error=error,
+    )
+    return _draft_private(HTMLResponse(
+        _shell("Проверка адреса", body, user, head=review_ui.head(nonce)), status_code=status
+    ), nonce=nonce)
+
+
+async def _preview_form(request):
+    # No addresses in the URL or request logs. Bound the raw request even
+    # when Content-Length is missing; never parse/upload a multipart body.
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+        raise review_ui.PreviewError("Некорректный формат формы.")
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > 8192:
+            raise review_ui.PreviewError("Слишком большой объём данных формы.")
+        data.extend(chunk)
+    try:
+        pairs = parse_qsl(data.decode("utf-8"), keep_blank_values=True,
+                          strict_parsing=True, errors="strict", max_num_fields=4)
+    except (ValueError, UnicodeError) as exc:
+        raise review_ui.PreviewError("Некорректный формат формы.") from exc
+    form = dict(pairs)
+    if len(form) != len(pairs):
+        raise review_ui.PreviewError("Некорректные поля формы.")
+    return form
 
 
 def _draft_error(exc):
@@ -2617,9 +2613,18 @@ def _read_itinerary(folder: Path):
         return (folder / "itinerary.txt").read_text(encoding="utf-8")
 
 
-def _delete_owned_route(folder: Path, user: str):
+def _delete_owned_route(folder: Path, user: str, confirmation=None):
     with route_lock(folder):
         if _owned_meta(folder, user) is not None:
+            if (folder / "draft.json").is_file():
+                state = drafts._load(folder, user, check_expiry=False)
+                # A stale review form cannot delete a newly completed route.
+                # Preserve the existing empty-form delete for completed routes.
+                if state["state"] == "completed":
+                    if confirmation:
+                        raise drafts.DraftConflict("Stale draft deletion")
+                elif confirmation != {"revision": str(state["revision"]), "delete_all": "yes"}:
+                    raise drafts.DraftConflict("Explicit draft deletion required")
             shutil.rmtree(folder, ignore_errors=True)
 
 
@@ -2764,24 +2769,75 @@ def create_app(session_secret: str | None = None) -> FastAPI:
         if not user:
             return RedirectResponse("/login", status_code=303)
         if not _drafts_enabled():
-            return HTMLResponse("Черновик не найден", status_code=404)
+            return _draft_private(HTMLResponse("Черновик не найден", status_code=404))
         folder = _find_run_folder(user, run_id)
         if folder is None:
-            return HTMLResponse("Черновик не найден", status_code=404)
+            return _draft_private(HTMLResponse("Черновик не найден", status_code=404))
         try:
             state = await run_in_threadpool(drafts.read_draft, folder, user)
         except Exception as exc:
-            return _draft_error(exc)
+            return _draft_private(_draft_error(exc))
         if state["state"] == "completed":
             return RedirectResponse(f"/routes/{run_id}", status_code=303)
-        return HTMLResponse(_draft_page(user, run_id, state))
+        return _draft_private(HTMLResponse(await run_in_threadpool(_draft_page, user, run_id, state)))
+
+    async def _review(request, run_id, source_row, *, preview=False):
+        user = _require_user(request)
+        if not user:
+            response = HTMLResponse("Нужен вход", status_code=401) if preview else RedirectResponse("/login", status_code=303)
+            return _draft_private(response)
+        if (not _drafts_enabled() or len(run_id) != 32
+                or any(ch not in "0123456789abcdef" for ch in run_id)
+                or source_row <= 0):
+            return _draft_private(HTMLResponse("Черновик или строка не найдены", status_code=404))
+        folder = _find_run_folder(user, run_id)
+        if folder is None:
+            return _draft_private(HTMLResponse("Черновик или строка не найдены", status_code=404))
+        try:
+            state = await run_in_threadpool(drafts.read_draft, folder, user)
+        except Exception as exc:
+            return _draft_private(_draft_error(exc))
+        if state["state"] == "completed":
+            return _draft_private(HTMLResponse("Маршрут уже рассчитан", status_code=409))
+        found = review_ui.find_row(state, source_row)
+        if found is None:
+            return _draft_private(HTMLResponse("Строка не найдена", status_code=404))
+        source, row = found
+        proposal = None
+        if preview:
+            try:
+                form = await _preview_form(request)
+                if form.get("revision") != str(state["revision"]):
+                    return await run_in_threadpool(
+                        _review_response, user, run_id, state, source, row,
+                        error="Черновик изменился. Проверьте актуальные данные.", status=409,
+                    )
+                proposal = await run_in_threadpool(
+                    review_ui.prepare_preview, state, source, row,
+                    RoutePolicy.from_config(Config()), form,
+                )
+            except review_ui.PreviewError as exc:
+                return await run_in_threadpool(
+                    _review_response, user, run_id, state, source, row, error=str(exc), status=422,
+                )
+        return await run_in_threadpool(
+            _review_response, user, run_id, state, source, row, proposal=proposal,
+        )
+
+    @app.get("/routes/{run_id}/draft/review/{source_row}", response_class=HTMLResponse)
+    async def review_row(request: Request, run_id: str, source_row: int):
+        return await _review(request, run_id, source_row)
+
+    @app.post("/routes/{run_id}/draft/review/{source_row}/preview", response_class=HTMLResponse)
+    async def preview_review(request: Request, run_id: str, source_row: int):
+        return await _review(request, run_id, source_row, preview=True)
 
     async def _draft_action(request, run_id, action):
         user = _require_user(request)
         if not user:
             return HTMLResponse("Нужен вход", status_code=401)
         if not _drafts_enabled():
-            return HTMLResponse("Черновик не найден", status_code=404)
+            return _draft_private(HTMLResponse("Черновик не найден", status_code=404))
         folder = _find_run_folder(user, run_id)
         if folder is None:
             return HTMLResponse("Черновик не найден", status_code=404)
@@ -2845,8 +2901,20 @@ def create_app(session_secret: str | None = None) -> FastAPI:
         if run_id.isalnum():
             folder = _find_run_folder(user, run_id)   # уже проверяет владельца по meta.uploaded_by
             if folder is not None:
+                confirmation = None
+                if (folder / "draft.json").is_file():
+                    try:
+                        if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() == "application/x-www-form-urlencoded":
+                            confirmation = await _preview_form(request)
+                        elif request.headers.get("content-length", "0") != "0":
+                            confirmation = {"invalid": "yes"}
+                    except review_ui.PreviewError:
+                        confirmation = {"invalid": "yes"}
                 try:
-                    await run_in_threadpool(_delete_owned_route, folder, user)
+                    await run_in_threadpool(_delete_owned_route, folder, user, confirmation)
+                except drafts.DraftConflict:
+                    return _draft_private(HTMLResponse(
+                        "Подтвердите удаление всего актуального черновика.", status_code=409))
                 except RouteRecoveryRequired:
                     log_event("route.recovery.required", level=40, run_id=run_id)
                     return HTMLResponse("Маршрут требует восстановления.", status_code=503)
