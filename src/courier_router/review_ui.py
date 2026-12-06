@@ -82,7 +82,8 @@ _STATUS_REASON = {
 
 CSS = """
 .review-page, .review-page * { min-width: 0; overflow-wrap: anywhere; }
-.review-page h2 { margin-top: 16px; }
+.review-page h1, .review-page h2 { margin-top: 16px; }
+.review-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 .review-counts { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 8px; margin: 12px 0; }
 .review-count { border: 1px solid var(--line); background: var(--surface-2); padding: 10px; border-radius: 12px; }
 .review-count strong { display: block; font-size: 21px; }
@@ -196,6 +197,8 @@ def explanations(status, codes):
     codes = reason_codes(codes)
     code_set = set(codes)
     messages = [message for group, message in _REASON_GROUPS if group & code_set]
+    if status == "rejected" and not any(code in code_set for code in ("strong_mismatch", "outside_expected_area", "invalid_coordinates")):
+        messages.insert(0, _STATUS_REASON["rejected"])
     for code in codes:
         for field, label in _FIELDS.items():
             for kind, prefix in (("conflict", "Не совпадает"), ("missing_request", "В исходном адресе отсутствует"),
@@ -446,6 +449,8 @@ def detail(run_id, state, source, row, policy: RoutePolicy, directory="", *, pro
     candidate_html = f'<ul class="review-list">{"".join(candidates)}</ul>' if candidates else "<p>Сохранённых вариантов нет.</p>"
     if count > MAX_CANDIDATES:
         candidate_html += f'<p>Показаны данные из первых {MAX_CANDIDATES} вариантов ответа; всего записей: {count}.</p>'
+    elif count > len(cards):
+        candidate_html += '<p>Часть записей ответа не содержит названия адреса и не может быть выбрана.</p>'
     controls = ""
     if editable:
         address = proposal["address"] if proposal and proposal["action"] == "address" else strip_apartment(source["address_raw"])
@@ -501,7 +506,7 @@ def detail(run_id, state, source, row, policy: RoutePolicy, directory="", *, pro
 
 
 def head(nonce=""):
-    script = f'<script nonce="{esc(nonce)}" defer></script>' if False else ""
+    script = ""
     # Run after the document is parsed; no external JavaScript.
     if nonce:
         script = f'<script nonce="{esc(nonce)}">document.addEventListener("DOMContentLoaded", () => {{ {MAP_JS} }});</script>'
