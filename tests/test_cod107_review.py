@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import base64
-import copy
 import io
 import math
 import time
@@ -381,3 +380,16 @@ def test_cod107_stale_draft_delete_cannot_remove_completed_route(scenario, clien
     assert (folder / "route.json").read_bytes() == before
     assert client.post(target, follow_redirects=False).status_code == 303
     assert not folder.exists()
+
+
+def test_cod107_routing_error_preserves_admitted_count_and_offers_only_routing_retry(scenario, client):
+    folder = create(client, scenario)
+    assert action(client, folder, "geocode", 0).status_code == 303
+    scenario.router.failure = RuntimeError("synthetic matrix failure")
+    assert action(client, folder, "finalize", 1).status_code == 303
+    response = client.get(url(folder))
+    assert "Всего заказов: 6. Допущено: 6. Не допущено: 0." in response.text
+    assert "Расчёт маршрута не завершён. Проверенные адреса сохранены." in response.text
+    assert "Рассчитать маршрут" in response.text
+    assert "Проверить непроверенные адреса" not in response.text
+    assert scenario.geo.calls == list(range(1, 7))
