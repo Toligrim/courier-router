@@ -209,3 +209,32 @@ suite на exact candidate. Сохранить матрицу 31/31, reason-code
 описание тестов доказательством PASS до получения проверенного прогона.
 V2 activation, migration/backup/restore на реальных данных и внезапное
 прерывание процесса между файлами и SQLite не проверяются этим offline suite.
+
+
+## COD-106 — сохраняемые черновики
+
+Opt-in `WEB_DRAFTS_ENABLED=1`, V1 по умолчанию неизменна. Новые
+synthetic HTTP/SQLite/policy/solver regressions в
+`tests/test_cod106_drafts.py` используют реальные XLSX/CSV, заглушку
+PDF-конвертера, legacy provider stubs и отдельный случай настоящего
+YandexMapsGeocoder с offline lookup_batch. Все шесть исходных строк
+сохраняются при одиночном конфликте, нескольких review/rejected/
+not_found/technical_error и частичном сетевом сбое. Проверяются
+checkpoint и reload, повторы/конкурентные submit/upload, повтор
+только неуспешных поисков, invalid coordinates, stale policy/dictionary,
+неизменяемость исходных строк, idempotent finalization и запрет матрицы
+для недопущенных строк. При сбое matrix/geometry/render/solver/publish
+нет частичного готового маршрута; routing retry не повторяет geocode.
+TTL, новые identity после expiry, quota, size/parse, PDF source retention,
+cross-user isolation, server-only admission и orphan fail-closed.
+Default flag остаётся off. Никаких новых xfail/deselection.
+
+Это не приёмка structured top-K backend, подтверждений COD-107/108,
+живой сети или crash recovery между файловыми операциями; соответствующие
+gates COD-110 и COD-116 сохраняются. Новые тесты не заменяют прежний
+offline набор COD-95–105 и policy/diagnostic contracts. Проверить exact
+candidate в pinned ARM64 Bubblewrap окружении, сохранить JUnit всех
+групп, matrix 31/31, reason-code/schema parity 148/148, SHA256 всех
+изменённых исходников, refs и dependency manifest. Те же 17
+legacy OCR exclusions; никаких новых исключений. Исторические результаты
+выше относятся к ранее проверенным SHA.
