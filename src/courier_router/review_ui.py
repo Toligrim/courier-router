@@ -84,7 +84,7 @@ CSS = """
 .review-page, .review-page * { min-width: 0; overflow-wrap: anywhere; }
 .review-page h1, .review-page h2 { margin-top: 16px; }
 .review-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
-.review-counts { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 8px; margin: 12px 0; }
+.review-counts { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 8px; margin: 12px 0; }
 .review-count { border: 1px solid var(--line); background: var(--surface-2); padding: 10px; border-radius: 12px; }
 .review-count strong { display: block; font-size: 21px; }
 .review-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; grid-template-columns: repeat(2,minmax(0,1fr)); }
@@ -119,6 +119,7 @@ CSS = """
 .review-page .review-delete { margin-top: 20px; border-top: 1px solid var(--line); }
 @media (max-width: 640px) {
   .review-page { padding: 14px; }
+  .review-counts { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .review-list, .review-forms { grid-template-columns: minmax(0,1fr); }
   .review-page .btn { width: 100%; }
 }
@@ -319,13 +320,21 @@ def dashboard(run_id, state):
     accepted_html = (f'<details><summary>Допущенные заказы ({len(admitted)})</summary>'
                      f'<ul class="review-list">{"".join(admitted)}</ul></details>') if admitted else ""
     delete_url = base.removesuffix("/draft") + "/delete"
+    if phase == "routing" and state["state"] == "failed":
+        state_reason = ('<p class="review-warning">Расчёт маршрута не завершён. Проверенные адреса сохранены. '
+                        'Если доступен повтор расчёта, проверять адреса заново не нужно.</p>')
+        safe = reason_codes(state["reason_codes"])
+        if safe:
+            state_reason += f'<details><summary>Технические причины</summary><p class="muted">{esc(", ".join(safe))}</p></details>'
+    else:
+        state_reason = _reason_html(state["state"], state["reason_codes"], technical=True)
     return f"""<section class="card review-page">
 <h1>Черновик маршрута</h1>
 <p>{esc(LABELS[state["state"]])}</p>
 <p>{esc(summary)}</p>
 {count_html}
 {warning}
-{_reason_html(state["state"], state["reason_codes"], technical=True)}
+{state_reason}
 {action}
 {problem_html}
 {accepted_html}
@@ -423,7 +432,9 @@ def _proposal_html(proposal):
         value = f'Предлагаемый адрес дома: {proposal["address"]}. Поиск ещё не выполнялся.'
     else:
         value = f'Выбран для просмотра: {proposal["card"]["label"]}. Принадлежность координат этому варианту не подтверждена.'
-    return f'<div class="review-warning" role="status"><h2>Предпросмотр — не сохранено</h2><p>{esc(value)}</p><p>Статус заказа не изменён. Маршрут не будет рассчитан по этому предложению.</p></div>'
+    return (f'<div class="review-warning" role="status"><h2>Предпросмотр — не сохранено</h2><p>{esc(value)}</p>'
+            '<p>Статус заказа не изменён. Маршрут не будет рассчитан по этому предложению.</p>'
+            '<button class="btn secondary" type="button" disabled>Сохранить исправление</button></div>')
 
 
 def detail(run_id, state, source, row, policy: RoutePolicy, directory="", *, proposal=None, error=""):
