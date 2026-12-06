@@ -332,7 +332,7 @@ def dashboard(run_id, state):
 <div class="toolbar"><a class="btn secondary" href="/">К списку маршрутов</a></div>
 <details class="review-delete"><summary>Удалить черновик</summary>
 <p>Будет удалён весь черновик и исходный файл. Отдельные заказы здесь не удаляются.</p>
-<form method="post" action="{delete_url}">
+<form method="post" action="{delete_url}">{_revision(state)}
 <label class="check-row"><input type="checkbox" required name="delete_all" value="yes">Удалить весь черновик</label>
 <button class="btn secondary" type="submit">Удалить черновик целиком</button>
 </form></details>
@@ -398,13 +398,15 @@ def _map_html(policy, row, directory, proposal, editable):
         bg = "".join(f'<path class="review-map-grid" d="M{x} 0V{HEIGHT}"/>' for x in range(0, WIDTH, 64))
         bg += "".join(f'<path class="review-map-grid" d="M0 {y}H{WIDTH}"/>' for y in range(0, HEIGHT, 64))
         detail = "Схема координат без улиц: локальные тайлы отсутствуют. Не используйте схему как карту домов."
+    if proposal is not None and proposal["action"] == "candidate":
+        detail = "Маркер относится к исходному ответу, а не к выбранному варианту. " + detail
     pin_class = "review-map-proposed" if manual else f"review-map-pin {esc(status)}"
     return f"""<figure class="review-map">
 <svg viewBox="0 0 {WIDTH} {HEIGHT}" role="img" aria-label="{esc(marker)}" data-pick="{"yes" if pick else "no"}"
  data-left="{view.left:.8f}" data-top="{view.top:.8f}" data-world="{WORLD}">
 <title>{esc(marker)}</title>{bg}
 <text x="12" y="22" class="review-map-text">Север ↑</text>
-<circle class="{pin_class}" cx="{WIDTH / 2}" cy="{HEIGHT / 2}" r="8"/>
+<circle class="{pin_class}" cx="{view.marker_x:.4f}" cy="{view.marker_y:.4f}" r="8"/>
 <circle id="review-proposed-dot" class="review-map-proposed" cx="0" cy="0" r="8" visibility="hidden"/>
 </svg>
 <figcaption>{esc(marker)}. {view.lat:.7f}, {view.lon:.7f}. {esc(detail)}</figcaption>
