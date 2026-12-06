@@ -103,6 +103,9 @@ def exercise(browser, client, base, folder, geo, width, height, output):
         dashboard_layout = geometry(page, width)
         screenshot(page, output, f"{width}-dashboard")
         page.locator('li[data-source-row="3"] a').click()
+        # Navigation can finish asynchronously on WebKit; wait for the expected
+        # page marker before checking its contents, not for an arbitrary sleep.
+        page.get_by_role("heading", name="Строка 3, заказ №960003").wait_for(state="visible", timeout=5000)
         assert page.get_by_role("heading", name="Строка 3, заказ №960003").is_visible()
         assert page.get_by_text("Адрес отклонён", exact=True).is_visible()
         assert page.get_by_text("Исходный адрес", exact=True).is_visible()
@@ -136,6 +139,7 @@ def exercise(browser, client, base, folder, geo, width, height, output):
         assert page.evaluate("document.activeElement.id") == "review-lon"
 
         page.get_by_role("button", name="Проверить точку", exact=True).click()
+        page.get_by_role("heading", name="Предпросмотр — не сохранено").wait_for(state="visible", timeout=5000)
         assert page.get_by_role("heading", name="Предпросмотр — не сохранено").is_visible()
         assert page.get_by_text("Адрес отклонён", exact=True).is_visible()
         assert (folder / "draft.json").read_bytes() == before
@@ -143,15 +147,20 @@ def exercise(browser, client, base, folder, geo, width, height, output):
         screenshot(page, output, f"{width}-preview")
 
         page.get_by_role("link", name="Ко всем заказам (6)").click()
+        page.get_by_text("Всего заказов: 6. Допущено: 2. Не допущено: 4.", exact=True).wait_for(state="visible", timeout=5000)
         page.locator('li[data-source-row="3"] a').click()
+        page.wait_for_url(ORIGIN + base + "/review/3", timeout=5000)
+        page.get_by_role("heading", name="Строка 3, заказ №960003").wait_for(state="visible", timeout=5000)
         page.reload()
         assert page.get_by_role("heading", name="Предпросмотр — не сохранено").count() == 0
         assert page.get_by_text("Адрес отклонён", exact=True).is_visible()
         page.get_by_label("Исправленный адрес дома").fill("Санкт-Петербург, ул Учебная, д 12, кв 54321")
         page.get_by_role("button", name="Проверить адрес", exact=True).click()
+        page.get_by_role("heading", name="Предпросмотр — не сохранено").wait_for(state="visible", timeout=5000)
         assert page.get_by_role("heading", name="Предпросмотр — не сохранено").is_visible()
         assert "54321" not in page.content()
         page.get_by_role("button", name="Просмотреть вариант 1", exact=True).click()
+        page.get_by_text("Выбран для просмотра: Синтетическая карточка.", exact=False).wait_for(state="visible", timeout=5000)
         assert page.get_by_text("Выбран для просмотра: Синтетическая карточка.", exact=False).is_visible()
         assert (folder / "draft.json").read_bytes() == before
         assert not errors, errors
