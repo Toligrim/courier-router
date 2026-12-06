@@ -1,7 +1,7 @@
-"""COD-107: server-rendered, private address review and non-mutating previews.
+"""Private address review, non-mutating previews and explicit run-local actions.
 
-Legacy evidence is not a structured DecisionContext. This module cannot
-authorize an address, write a pin or change the persisted draft (COD-108).
+Legacy candidate evidence is not a structured DecisionContext. Only the
+server-side draft worker authorizes and persists a correction.
 """
 from __future__ import annotations
 
@@ -9,8 +9,7 @@ import html
 import re
 from collections import Counter
 
-from .address_components import parse_address
-from .candidate_search import build_queries
+from . import draft_review
 from .diagnostics import reason_codes
 from .geocode import strip_apartment
 from .review_map import HEIGHT, WIDTH, WORLD, build_review_map
@@ -27,7 +26,7 @@ LABELS = {
 RETRY_ROWS = frozenset({"pending", "not_found", "technical_error"})
 PREPARE_ROWS = frozenset({"review", "rejected", "not_found", "technical_error"})
 MAX_CANDIDATES = 12
-MAX_ADDRESS = 512
+MAX_ADDRESS = draft_review.MAX_ADDRESS
 
 _REASON_GROUPS = (
     ({"city_mismatch", "region_mismatch", "locality_mismatch", "prefix_locality_tokens_missing",
@@ -57,6 +56,7 @@ _REASON_GROUPS = (
      "Не удалось однозначно разобрать адрес."),
     ({"policy_review_required", "low_confidence", "candidate_score_below_verified",
       "policy_invalid_confidence"}, "Недостаточно данных для автоматического допуска."),
+    ({"policy_manual_point"}, "Ручная точка допущена для этого маршрута; адрес не проверен."),
     ({"policy_stale_confirmation"}, "Изменился контекст проверки. Нужен новый импорт."),
     ({"parse_error"}, "Не удалось разобрать весь маршрутный лист."),
     ({"matrix_error", "solver_error", "solver_infeasible", "geometry_error", "render_error"},
@@ -258,6 +258,8 @@ def candidate_cards(row):
 
 def _found_address(row):
     geo = _mapping(row.get("geo"))
+    if geo.get("provider") == "manual" and row.get("review_history"):
+        return "Адрес для курьера (ручная точка, не проверен)", _text(geo.get("normalized_address"))
     resolver = _mapping(_mapping(geo.get("raw")).get("_resolver"))
     title = _text(resolver.get("yandex_title"))
     subtitle = _text(resolver.get("yandex_subtitle"))
@@ -309,8 +311,8 @@ def dashboard(run_id, state):
     warning = ""
     if phase != "parse" and total > accepted:
         warning = ('<p class="review-warning">Расчёт заблокирован, пока не допущены все заказы. '
-                   'Можно посмотреть причины, повторить неудачный поиск или подготовить исправление. '
-                   'Сохранение ручных решений ещё недоступно.</p>')
+                   'Можно исправить адрес дома, повторить неудачный поиск или отдельно сохранить ручную точку. '
+                   'Старые варианты нельзя подтверждать без проверенных данных.</p>')
     if state["state"] == "failed" and phase != "parse" and not state["retryable"]:
         warning += '<p class="review-warning">Изменился контекст проверки. Нужен новый импорт.</p>'
     problems, admitted = [], []
@@ -349,9 +351,10 @@ def dashboard(run_id, state):
 
 
 def _coordinate(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[+-]?[0-9]{1,3}(?:[.,][0-9]{1,10})?", value.strip()):
-        raise PreviewError("Введите числовые широту и долготу.")
-    return float(value.strip().replace(",", "."))
+    try:
+        return draft_review.coordinate(value)
+    except ValueError as exc:
+        raise PreviewError("Введите числовые широту и долготу.") from exc
 
 
 def prepare_preview(state, source, row, policy, form):
@@ -360,14 +363,11 @@ def prepare_preview(state, source, row, policy, form):
         raise PreviewError("Для этой строки подготовка исправления недоступна.")
     action = form.get("action")
     if action == "address" and set(form) == {"revision", "action", "address"}:
-        address = form["address"]
-        if (not isinstance(address, str) or not address.strip() or len(address) > MAX_ADDRESS
-                or any(ord(char) < 32 for char in address)):
-            raise PreviewError("Введите адрес дома (до 512 символов).")
-        queries = build_queries(parse_address(address, source["district"]))
-        if not queries:
-            raise PreviewError("Не удалось однозначно разобрать адрес дома. Укажите регион, населённый пункт, улицу и дом.")
-        return {"action": "address", "address": queries[0].text}
+        try:
+            address = draft_review.canonical_address(form["address"])
+        except ValueError as exc:
+            raise PreviewError("Не удалось однозначно разобрать адрес дома (до 512 символов). Укажите регион, населённый пункт, улицу и дом.") from exc
+        return {"action": "address", "address": address}
     if action == "manual" and set(form) == {"revision", "action", "lat", "lon"}:
         lat, lon = _coordinate(form["lat"]), _coordinate(form["lon"])
         decision = manual_decision(policy, lat, lon)
@@ -423,7 +423,7 @@ def _map_html(policy, row, directory, proposal, editable):
 <p id="review-map-notice" class="muted" role="status" aria-live="polite"></p>"""
 
 
-def _proposal_html(proposal):
+def _proposal_html(proposal, save_target, state):
     if proposal is None:
         return ""
     if proposal["action"] == "manual":
@@ -432,9 +432,23 @@ def _proposal_html(proposal):
         value = f'Предлагаемый адрес дома: {proposal["address"]}. Поиск ещё не выполнялся.'
     else:
         value = f'Выбран для просмотра: {proposal["card"]["label"]}. Принадлежность координат этому варианту не подтверждена.'
+    controls = '<button class="btn secondary" type="button" disabled>Сохранить исправление</button>'
+    if proposal.get("save_token") and proposal["action"] in ("manual", "address"):
+        fields = {"action": proposal["action"], **draft_review.fields_for(proposal),
+                  "token": proposal["save_token"]}
+        hidden = "".join(f'<input type="hidden" name="{esc(key)}" value="{esc(value)}">'
+                         for key, value in fields.items())
+        if proposal["action"] == "manual":
+            explanation = "Вы сохраняете выбранную вами точку только для этого маршрута. Это не подтверждение найденного дома и не закрепление адреса."
+            button = "Сохранить ручную точку для маршрута"
+        else:
+            explanation = "Будет выполнен новый поиск исправленного адреса дома. Допуск возможен только по серверной политике; исходная строка сохранится."
+            button = "Сохранить исправленный адрес и выполнить поиск"
+        controls = (f'<p>{esc(explanation)}</p><form method="post" action="{esc(save_target)}">'
+                    f'{_revision(state)}{hidden}<button class="btn" type="submit">{esc(button)}</button></form>')
     return (f'<div class="review-warning" role="status"><h2>Предпросмотр — не сохранено</h2><p>{esc(value)}</p>'
             '<p>Статус заказа не изменён. Маршрут не будет рассчитан по этому предложению.</p>'
-            '<button class="btn secondary" type="button" disabled>Сохранить исправление</button></div>')
+            f'{controls}</div>')
 
 
 def detail(run_id, state, source, row, policy: RoutePolicy, directory="", *, proposal=None, error=""):
@@ -466,7 +480,10 @@ def detail(run_id, state, source, row, policy: RoutePolicy, directory="", *, pro
         candidate_html += '<p>Часть записей ответа не содержит названия адреса и не может быть выбрана.</p>'
     controls = ""
     if editable:
-        address = proposal["address"] if proposal and proposal["action"] == "address" else strip_apartment(source["address_raw"])
+        history = row.get("review_history", [])
+        corrected = (history[-1]["payload"]["address"] if history and history[-1]["action"] == "address"
+                     else strip_apartment(source["address_raw"]))
+        address = proposal["address"] if proposal and proposal["action"] == "address" else corrected
         # The source remains fully visible above even when too long to suggest.
         if len(address) > MAX_ADDRESS:
             address = ""
@@ -475,7 +492,7 @@ def detail(run_id, state, source, row, policy: RoutePolicy, directory="", *, pro
         confirm = ('<button class="btn secondary" type="button" disabled>Подтвердить найденный адрес</button>'
                    if row["status"] == "review" else "")
         controls = f"""<h2>Подготовить исправление</h2>
-<p id="review-save-note">Сейчас доступна только проверка предложения. Для подтверждения адреса или сохранения новой точки требуется следующий этап.</p>
+<p id="review-save-note">Сначала проверьте предложение, затем явно сохраните его для этого маршрута. Старые варианты поиска нельзя подтверждать.</p>
 {confirm}
 <div class="review-forms">
 <form class="review-form" method="post" action="{target}">
@@ -490,7 +507,7 @@ def detail(run_id, state, source, row, policy: RoutePolicy, directory="", *, pro
 <div class="review-coords">
 <div class="field"><label for="review-lat">Широта</label><input id="review-lat" name="lat" inputmode="decimal" maxlength="16" value="{lat}" required autocomplete="off"></div>
 <div class="field"><label for="review-lon">Долгота</label><input id="review-lon" name="lon" inputmode="decimal" maxlength="16" value="{lon}" required autocomplete="off"></div>
-</div><p class="muted">Ручная точка не означает, что дом проверен. Сохранение пока недоступно.</p>
+</div><p class="muted">Ручная точка не означает, что дом проверен. Она действует только в этом маршруте.</p>
 <button class="btn" type="submit" aria-describedby="review-save-note">Проверить точку</button>
 </form></div>"""
     retry = ""
@@ -499,13 +516,28 @@ def detail(run_id, state, source, row, policy: RoutePolicy, directory="", *, pro
                  '<button class="btn" type="submit">Повторить поиск неудачных адресов</button>'
                  '<p class="muted">Успешные точки и сохранённые конфликты не пересчитываются.</p></form>')
     error_html = f'<p class="review-warning" role="alert">{esc(error)}</p>' if error else ""
+    history = row.get("review_history", [])
+    saved = ""
+    if history:
+        last = history[-1]
+        if last["action"] == "manual":
+            saved = f'<p class="review-warning">{esc(draft_review.MANUAL_NOTE)}</p>'
+        else:
+            saved = f'<p>Исправленный адрес для поиска: {esc(last["payload"]["address"])}. Исходная строка сохранена.</p>'
+        original = row["review_original"]
+        label, previous = _found_address(original)
+        saved += (f'<details><summary>Первоначальный результат поиска</summary><p>{esc(label)}: {esc(previous)}</p>'
+                  f'{_reason_html(original["status"], original["reason_codes"], technical=True)}</details>')
+    if editable and len(history) >= draft_review.MAX_ACTIONS:
+        saved += '<p class="review-warning">Достигнут лимит сохранённых исправлений этой строки. Нужен новый импорт.</p>'
     return f"""<section class="card review-page">
 <a class="btn secondary" href="{base}">Ко всем заказам ({int(state["total"])})</a>
 <h1>Строка {row_id}, заказ №{esc(source["order_no"])}</h1>
 {_badge(row["status"])}
 {_reason_html(row["status"], row["reason_codes"], technical=True)}
 {error_html}
-{_proposal_html(proposal)}
+{_proposal_html(proposal, f'{base}/review/{row_id}/save', state)}
+{saved}
 <h2>Исходный адрес</h2>
 <p class="review-address">{esc(source["address_raw"])}</p>
 <h2>{esc(found_label)}</h2>{found_html}
