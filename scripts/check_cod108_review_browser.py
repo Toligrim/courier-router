@@ -1,69 +1,135 @@
 #!/usr/bin/env python3
 """Offline COD-108 browser acceptance for explicit manual and corrected-address save.
 
-Reuse COD-107 synthetic HTTPS interception and fixture patterns. A separate
-run per viewport prevents a previous successful save from hiding failures.
-No external provider, browser download, network listener or real user data.
+Use the real ASGI app over an ephemeral IPv4 loopback HTTP listener inside
+an isolated network namespace. A separate run per viewport prevents a
+previous successful save from hiding failures. No external provider, browser
+download or real user data. HTTP cookies are allowed only for this fixture.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import socket
 import tempfile
+import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from fastapi.testclient import TestClient
+import uvicorn
 from playwright.sync_api import sync_playwright
 
-from check_cod107_review_browser import (ORIGIN, SIZES, geometry, screenshot, FakeGeocoder,
+from check_cod107_review_browser import (SIZES, geometry, screenshot, FakeGeocoder,
                                           OWNER, PASSWORD, workbook, write_tiles)
 from test_cod106_drafts import FakeRouter
 from courier_router import cli, drafts, web
 from courier_router.config import Config
 
 
-def exercise(browser, client, folder, geocoder, router, width, height, output):
+def require_loopback_only():
+    # The caller must supply a private network namespace (e.g. Bubblewrap).
+    # Fail before binding or launching a browser if a network interface exists.
+    if {name for _, name in socket.if_nameindex()} != {"lo"}:
+        raise RuntimeError("COD-108 requires a private loopback-only network namespace")
+
+
+@contextmanager
+def loopback_server(app):
+    require_loopback_only()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(128)
+        port = listener.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(
+            app, host="127.0.0.1", port=port, log_config=None, access_log=False,
+            proxy_headers=False, lifespan="on", timeout_graceful_shutdown=5))
+        worker = threading.Thread(target=server.run, kwargs={"sockets": [listener]},
+                                  daemon=True)
+        worker.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not server.started:
+                if not worker.is_alive() or time.monotonic() >= deadline:
+                    raise RuntimeError("COD-108 loopback server failed to start")
+                time.sleep(0.01)
+            yield f"http://127.0.0.1:{port}"
+            if not worker.is_alive():
+                raise RuntimeError("COD-108 loopback server stopped unexpectedly")
+        finally:
+            server.should_exit = True
+            worker.join(timeout=10)
+            if worker.is_alive():
+                raise RuntimeError("COD-108 loopback server failed to stop")
+
+
+def verify_save_redirects(base, redirects, followed):
+    saves = [base + f"/review/{row}/save" for row in (2, 3)]
+    assert redirects == [("POST", path, base) for path in saves], redirects
+    assert followed == [("POST", path, "GET", base, 200) for path in saves], followed
+
+
+def exercise(browser, origin, folder, geocoder, router, width, height, output):
     base = f"/routes/{folder.name}/draft"
     context = browser.new_context(viewport={"width": width, "height": height},
                                   is_mobile=width <= 430, has_touch=width <= 430,
                                   device_scale_factor=1, service_workers="block")
     external, errors, requests = [], [], []
+    redirects, followed = [], []
+    server_origin = urlsplit(origin)
 
-    def fulfill(route):
-        req = route.request
+    def allowed(url):
+        dest = urlsplit(url)
+        return (dest.scheme == server_origin.scheme and dest.netloc == server_origin.netloc
+                and not dest.query and (dest.path == "/favicon.ico" or dest.path == base
+                                        or dest.path.startswith(base + "/")))
+
+    def record_request(req):
         dest = urlsplit(req.url)
-        if dest.scheme != "https" or dest.netloc != "review.test":
-            external.append(dest.scheme + "://" + dest.netloc)
-            route.abort()
-            return
-        if dest.path == "/favicon.ico":
-            route.fulfill(status=204, body="")
-            return
-        if not (dest.path == base or dest.path.startswith(base + "/")) or dest.query:
-            external.append("unexpected same-origin resource")
-            route.abort()
-            return
-        requests.append((req.method, dest.path))
-        headers = {}
-        if req.headers.get("content-type"):
-            headers["content-type"] = req.headers["content-type"]
-        response = client.request(req.method, dest.path, headers=headers,
-                                  content=req.post_data_buffer, follow_redirects=False)
-        headers = {key: value for key, value in response.headers.items()
-                   if key not in {"content-length", "content-encoding", "transfer-encoding", "set-cookie"}}
-        route.fulfill(status=response.status_code, headers=headers, body=response.content)
+        if not allowed(req.url):
+            external.append(dest.scheme + "://" + dest.netloc + dest.path)
+        elif dest.path != "/favicon.ico":
+            requests.append((req.method, dest.path))
 
-    context.route("**/*", fulfill)
+    def guard(route):
+        if not allowed(route.request.url):
+            route.abort()
+        elif urlsplit(route.request.url).path == "/favicon.ico":
+            route.fulfill(status=204, body="")
+        else:
+            route.continue_()
+
+    def record_response(response):
+        req = response.request
+        path = urlsplit(req.url).path
+        if response.status == 303:
+            redirects.append((req.method, path, response.headers.get("location")))
+        previous = req.redirected_from
+        if previous is not None:
+            followed.append((previous.method, urlsplit(previous.url).path,
+                             req.method, path, response.status))
+
+    # Routing is only a deny guard; app responses and redirect hops travel
+    # over the actual socket. Request events also see redirected requests.
+    context.on("request", record_request)
+    context.route("**/*", guard)
     page = context.new_page()
     page.on("pageerror", lambda exc: errors.append(str(exc)))
+    page.on("response", record_response)
     initial = drafts.read_draft(folder, OWNER)
     before = (folder / "draft.json").read_bytes()
     geocodes_before = len(geocoder.calls)
     try:
-        page.goto(ORIGIN + base)
+        # APIRequestContext shares cookies with this browser context; do not
+        # follow the login redirect or inject a synthetic session cookie.
+        login = context.request.post(origin + "/login",
+                                     form={"username": OWNER, "password": PASSWORD},
+                                     max_redirects=0, timeout=5000)
+        assert login.status == 303 and login.headers.get("location") == "/"
+        page.goto(origin + base)
         page.get_by_text("Всего заказов: 6. Допущено: 4. Не допущено: 2.", exact=True).wait_for(timeout=5000)
         page.locator('li[data-source-row="2"] a').click()
         page.get_by_role("heading", name="Строка 2, заказ №960002").wait_for(timeout=5000)
@@ -104,10 +170,12 @@ def exercise(browser, client, folder, geocoder, router, width, height, output):
         screenshot(page, output, f"{width}-ready")
         assert not errors, errors
         assert not external, external
+        verify_save_redirects(base, redirects, followed)
         return {"width": width, "height": height, "address_preview": address_layout,
                 "manual_preview": manual_layout, "ready": ready_layout, "source_unchanged": True,
                 "revision": 3, "saved": 2, "external_requests": len(external),
-                "page_errors": len(errors), "http_requests": len(requests)}
+                "page_errors": len(errors), "http_requests": len(requests),
+                "save_redirects": len(redirects), "redirected_gets": len(followed)}
     finally:
         context.close()
 
@@ -118,6 +186,7 @@ def main():
     parser.add_argument("--executable", help="Already installed local browser, never download")
     parser.add_argument("--screenshots-dir", type=Path)
     args = parser.parse_args()
+    require_loopback_only()
     output = args.screenshots_dir
     if output is not None:
         output.mkdir(parents=True, exist_ok=True)
@@ -135,13 +204,11 @@ def main():
               patch.object(web, "Config", lambda: cfg),
               patch.object(cli, "get_geocoder", lambda c: geocoder),
               patch.object(cli, "get_router", lambda c: router),
-              patch.dict(os.environ, {"WEB_DRAFTS_ENABLED": "1", "WEB_HTTPS_ONLY": "1",
+              patch.dict(os.environ, {"WEB_DRAFTS_ENABLED": "1", "WEB_HTTPS_ONLY": "0",
                                       "WEB_REVIEW_TILE_DIR": str(root / "tiles")})):
             web._save_users({OWNER: web._hash_password(PASSWORD)})
             user_root = web._user_runs_root(OWNER)
-            with TestClient(web.create_app("synthetic-browser-secret"), base_url=ORIGIN) as client:
-                assert client.post("/login", data={"username": OWNER, "password": PASSWORD},
-                                   follow_redirects=False).status_code == 303
+            with loopback_server(web.create_app("synthetic-browser-secret")) as origin:
                 with sync_playwright() as pw:
                     launch = {"headless": True}
                     if args.executable:
@@ -162,8 +229,9 @@ def main():
                             assert saved["state"] == "needs_review"
                             geo = saved["rows"][2]["geo"]
                             write_tiles(root / "tiles", geo["lat"], geo["lon"])
-                            result.append(exercise(browser, client, folder, geocoder, router, width, height, output))
+                            result.append(exercise(browser, origin, folder, geocoder, router, width, height, output))
                         print(json.dumps({"engine": args.engine, "browser_version": browser.version,
+                                          "transport": "real-loopback-http", "https_cookie": "not tested",
                                           "results": result, "physical_iphone": "not tested"},
                                          ensure_ascii=False, indent=2))
                     finally:
