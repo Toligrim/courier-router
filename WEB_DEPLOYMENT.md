@@ -338,9 +338,19 @@ identity/digest, данные действия и digest предыдущего 
 COD-116 проверяет crash recovery. Для offline приёмки нужны
 tests/test_cod108_review_decisions.py и отдельный
 scripts/check_cod108_review_browser.py (Chromium/WebKit, те же ширины
-и ограничения, что COD-107). Browser проверяет сохранение и reload до ready;
-полная цепочка с матрицей/solver проверяется HTTP тестом. Комплексная
-приёмка COD-107/108 и DEV-проверка COD-115 обязательны.
+и синтетические данные, что COD-107). В отличие от COD-107, COD-108
+использует реальный временный Uvicorn HTTP listener на 127.0.0.1 со
+случайным портом: Playwright не должен подменять ответы save/303.
+Запускать только внутри отдельного Bubblewrap network namespace с
+единственным интерфейсом lo и рабочим loopback; скрипт откажется от
+запуска при наличии других интерфейсов. Не подключать внешнюю сеть,
+не изменять host interfaces и не запускать listener на DEV/production.
+HTTP-сессия (WEB_HTTPS_ONLY=0) применяется только в synthetic fixture;
+HTTPS cookie и TLS этим browser test не проверяются, настройки сервиса
+не менять. Проверяются оба реальных POST 303 → GET 200, сохранение и
+reload до ready, отсутствие внешних запросов; listener закрывается
+после проверки. Полная цепочка с матрицей/solver проверяется HTTP тестом.
+Комплексная приёмка COD-107/108 и DEV-проверка COD-115 обязательны.
 
 HTML review использует no-store, no-referrer, CSP без внешних ресурсов/
 connect и nonce только для локального map-click скрипта. Экранируется
