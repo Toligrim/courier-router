@@ -1,8 +1,8 @@
-"""Opt-in persisted run workflow. No client-supplied admission or confirmation.
+"""Opt-in persisted run workflow with explicit run-local review actions.
 
-COD-106 uses the existing runtime geocoder and policy; structured candidate
-search/confirmation is not activated here. A run owns its immutable source rows
-and private provider evidence. All state transitions hold the COD-105 run lock.
+Structured candidate search/confirmation remains inactive. A run owns its
+immutable source rows and private evidence. All state transitions hold the
+COD-105 run lock; the client never supplies an admission decision.
 """
 from __future__ import annotations
 
@@ -17,13 +17,13 @@ from datetime import date
 from pathlib import Path
 from uuid import uuid4
 
-from . import cli
+from . import cli, draft_review
 from .diagnostics import (error_reason, log_event, reason_codes,
                           write_diagnostic_report, write_private_json)
 from .domain import GeoPoint, Operation, Payment, Stop, TimeWindow
 from .geocode import YandexMapsGeocoder
 from .route_edit import RouteRecoveryRequired, publish_artifacts, route_lock
-from .route_policy import POLICY_VERSION, RoutePolicy, legacy_decision
+from .route_policy import POLICY_VERSION, RoutePolicy, legacy_decision, manual_decision
 from .storage import Storage
 
 SCHEMA_VERSION = 1
@@ -381,7 +381,13 @@ def geocode_draft(c, folder, owner, revision):
             state.update(dictionary_version=dictionary, dictionary_set=True)
             _save(folder, state)
             for i in targets:
-                state["rows"][i] = _geocode_row(c, store, geocoder, state["source"][i], state["rows"][i])
+                source, prior = state["source"][i], state["rows"][i]
+                history = _review_history(c, state, source, prior)
+                effective = draft_review.corrected_source(source, history)
+                result = _geocode_row(c, store, geocoder, effective, prior)
+                if history:
+                    result.update(review_history=history, review_original=prior["review_original"])
+                state["rows"][i] = result
                 _save(folder, state)
             _diagnostics(folder, state)
             ready = all(row["status"] == "accepted" for row in state["rows"])
@@ -407,6 +413,83 @@ def geocode_draft(c, folder, owner, revision):
         return state
 
 
+def _review_history(c, state, source, row):
+    try:
+        return draft_review.checked_history(state, source, row, RoutePolicy.from_config(c), _digest)
+    except (ValueError, TypeError, KeyError, OverflowError) as exc:
+        raise DraftConflict("Invalid persisted review decision") from exc
+
+
+def _review_geocode(c, state, owner, effective, prior):
+    store = geocoder = None
+    try:
+        store = Storage(c.db_path)
+        store.alias_owner = owner
+        geocoder = cli.get_geocoder(c)
+        if (not state["dictionary_set"]
+                or getattr(geocoder, "dictionary_version", None) != state["dictionary_version"]):
+            raise DraftConflict("Draft dictionary version changed")
+        return _geocode_row(c, store, geocoder, effective, prior)
+    finally:
+        if store is not None:
+            store.con.close()
+        if geocoder is not None:
+            _close_client(geocoder)
+
+
+def apply_review(c, folder, owner, revision, source_row, action, fields):
+    """Persist an explicit, run-only correction. No candidate/pin/admission from the client."""
+    with route_lock(folder):
+        state = _load(folder, owner)
+        replay = _is_replay(state, revision)
+        index = next((i for i, source in enumerate(state["source"])
+                      if source["source_row"] == source_row), None)
+        if index is None:
+            raise DraftNotFound()
+        source, prior = state["source"][index], state["rows"][index]
+        policy = RoutePolicy.from_config(c)
+        value = draft_review.payload(action, fields, policy)
+        history = _review_history(c, state, source, prior)
+        if replay:
+            if any(entry["revision"] == revision and entry["action"] == action
+                   and entry["payload"] == value for entry in history):
+                return state
+            raise DraftConflict("Stale review action")
+        if not draft_review.can_apply(state, prior):
+            raise DraftConflict("Review action unavailable")
+        _check_stamp(c, state)
+        record = {"action": action, "scope": "run", "actor": owner,
+                  "at": time.time(), "source_row": source_row, "source_digest": _digest(source),
+                  "revision": revision, "payload": value, "reason": draft_review.REASONS[action],
+                  "previous_status": prior["status"], "previous_digest": _digest(draft_review.bare(prior))}
+        new_history = [*history, record]
+        original = prior["review_original"] if history else draft_review.bare(prior)
+        if action == "manual":
+            point = draft_review.manual_geo(source, value, history)
+            result = {"source_row": source_row, "status": "accepted", "attempts": prior["attempts"],
+                      "reason_codes": ["policy_manual_point"], "geo": asdict(point),
+                      "coord_status": "ok", "coord_note": "", "warnings": [draft_review.MANUAL_NOTE],
+                      "report": {"source": "manual"}, "diagnostic": {}}
+        else:
+            effective = draft_review.corrected_source(source, new_history)
+            result = _review_geocode(c, state, owner, effective, prior)
+        result.update(review_history=new_history, review_original=original)
+        state["rows"][index] = result
+        state["revision"] += 1
+        ready = all(row["status"] == "accepted" for row in state["rows"])
+        state.update(state="ready" if ready else "needs_review",
+                     retryable=any(row["status"] in RETRY_ROWS for row in state["rows"]),
+                     reason_codes=[])
+        # One atomic draft checkpoint owns both the action audit and admission.
+        _save(folder, state)
+        try:
+            _diagnostics(folder, state)
+        except Exception:
+            # Finalization regenerates diagnostics before any routing call.
+            log_event("draft.diagnostics.failed", level=40, exc_info=True)
+        return state
+
+
 def _admitted_stops(c, state):
     if not state["source"] or any(row["status"] != "accepted" for row in state["rows"]):
         raise DraftConflict("Unresolved stops")
@@ -417,8 +500,25 @@ def _admitted_stops(c, state):
         stop.coord_status = row["coord_status"]
         stop.coord_note = row["coord_note"]
         stop.warnings = row["warnings"]
-        if not _policy(c, stop.geo, row["report"], stop.coord_status).allowed:
-            raise DraftConflict("Stored stop no longer admitted")
+        history = _review_history(c, state, source, row)
+        last = history[-1] if history else None
+        if last and last["action"] == "manual":
+            point = draft_review.manual_geo(source, last["payload"], history[:-1])
+            if (row["geo"] != asdict(point) or row["report"] != {"source": "manual"}
+                    or row["reason_codes"] != ["policy_manual_point"]
+                    or stop.coord_status != "ok" or stop.coord_note != ""
+                    or stop.warnings != [draft_review.MANUAL_NOTE]
+                    or not manual_decision(RoutePolicy.from_config(c), point.lat, point.lon).allowed):
+                raise DraftConflict("Stored manual point no longer admitted")
+        else:
+            if last:
+                report = row.get("report")
+                if (not isinstance(report, dict) or report.get("row") != source["source_row"]
+                        or report.get("raw") != last["payload"]["address"]
+                        or report.get("lat") != stop.geo.lat or report.get("lon") != stop.geo.lon):
+                    raise DraftConflict("Stored corrected address no longer matches evidence")
+            if not _policy(c, stop.geo, row["report"], stop.coord_status).allowed:
+                raise DraftConflict("Stored stop no longer admitted")
         stops.append(stop)
     return stops
 

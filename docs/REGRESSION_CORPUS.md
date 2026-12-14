@@ -266,3 +266,27 @@ emulation за physical iPhone acceptance. Полное подтверждени
 Никаких новых xfail/deselection; прежние 17 OCR exclusions только
 в полном разрешённом suite. Исторические результаты относятся к
 ранее проверенным SHA.
+
+
+## COD-108 — отдельное сохранение исправлений текущего run
+
+`tests/test_cod108_review_decisions.py` добавляет synthetic HTTP/SQLite/
+policy/solver regressions: подписанный preview без мутации, явный save
+manual/address, исходные строки и evidence, actor/time/revision/scope,
+immutable XLSX, сохранение каждого заказа, повтор поиска только для
+исправленной строки, блокировка review/rejected результата, отсутствие
+pin/cache side effects у manual, запрет подмены формы и legacy candidate,
+owner/run/row/expiry, stale policy/dictionary, replay и параллельный save,
+повреждение audit/geo, повтор ORS после временной ошибки без geocode.
+Матрица только после допуска всех строк. Не отключать старые COD-106/107
+и policy tests; те же 17 legacy OCR exclusions, никаких новых исключений.
+
+`scripts/check_cod108_review_browser.py` — отдельный реальный браузер
+(320/390/430/1280 px) с независимым synthetic run на каждую ширину:
+preview address/manual, save, reload, ready, сохранность source,
+отсутствие внешних запросов и page errors. Полная цепочка XLSX→review→route
+и retry ORS проверяется HTTP тестом, а не браузерной эмуляцией готовой карты.
+WebKit дополнительно повторить не менее трёх раз; physical iPhone и реальные
+тайлы — COD-115. Structured candidate confirmation и identity gate
+COD-110, а также реальные provider/DEV и crash recovery COD-116 не закрыты.
+Не активировать V2, не менять окружения и не запускать GitHub Actions.

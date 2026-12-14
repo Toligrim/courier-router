@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.sessions import SessionMiddleware
 
 from .cli import cmd_plan, recompute_route, restore_route
-from . import drafts, review_ui
+from . import draft_review, drafts, review_ui
 from .config import Config
 from .route_policy import RoutePolicy
 from .route_edit import RouteRecoveryRequired, StaleRoute, route_lock, route_version, mark_done
@@ -2221,7 +2221,7 @@ def _review_response(user, run_id, state, source, row, *, proposal=None, error="
     ), nonce=nonce)
 
 
-async def _preview_form(request):
+async def _preview_form(request, *, max_fields=4):
     # No addresses in the URL or request logs. Bound the raw request even
     # when Content-Length is missing; never parse/upload a multipart body.
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
@@ -2233,7 +2233,7 @@ async def _preview_form(request):
         data.extend(chunk)
     try:
         pairs = parse_qsl(data.decode("utf-8"), keep_blank_values=True,
-                          strict_parsing=True, errors="strict", max_num_fields=4)
+                          strict_parsing=True, errors="strict", max_num_fields=max_fields)
     except (ValueError, UnicodeError) as exc:
         raise review_ui.PreviewError("Некорректный формат формы.") from exc
     form = dict(pairs)
@@ -2816,6 +2816,11 @@ def create_app(session_secret: str | None = None) -> FastAPI:
                     review_ui.prepare_preview, state, source, row,
                     RoutePolicy.from_config(Config()), form,
                 )
+                if proposal["action"] in ("manual", "address") and draft_review.can_apply(state, row):
+                    proposal["save_token"] = draft_review.proof(
+                        secret, user, run_id, source_row, state["revision"], proposal["action"],
+                        draft_review.fields_for(proposal),
+                    )
             except review_ui.PreviewError as exc:
                 return await run_in_threadpool(
                     _review_response, user, run_id, state, source, row, error=str(exc), status=422,
@@ -2831,6 +2836,41 @@ def create_app(session_secret: str | None = None) -> FastAPI:
     @app.post("/routes/{run_id}/draft/review/{source_row}/preview", response_class=HTMLResponse)
     async def preview_review(request: Request, run_id: str, source_row: int):
         return await _review(request, run_id, source_row, preview=True)
+
+    @app.post("/routes/{run_id}/draft/review/{source_row}/save", response_class=HTMLResponse)
+    async def save_review(request: Request, run_id: str, source_row: int):
+        user = _require_user(request)
+        if not user:
+            return _draft_private(HTMLResponse("Нужен вход", status_code=401))
+        if (not _drafts_enabled() or len(run_id) != 32
+                or any(ch not in "0123456789abcdef" for ch in run_id) or source_row <= 0):
+            return _draft_private(HTMLResponse("Черновик или строка не найдены", status_code=404))
+        folder = _find_run_folder(user, run_id)
+        if folder is None:
+            return _draft_private(HTMLResponse("Черновик или строка не найдены", status_code=404))
+        try:
+            form = await _preview_form(request, max_fields=5)
+            fields = draft_review.input_fields(form)
+            raw = form["revision"]
+            if (not raw or len(raw) > 20 or not raw.isascii() or not raw.isdecimal()
+                    or str(int(raw)) != raw):
+                raise ValueError("Invalid revision")
+            revision = int(raw)
+            token = form["token"]
+            expected = draft_review.proof(secret, user, run_id, source_row, revision, form["action"], fields)
+            if (len(token) != 64 or any(ch not in "0123456789abcdef" for ch in token)
+                    or not hmac.compare_digest(token, expected)):
+                return _draft_private(HTMLResponse("Сначала проверьте актуальное предложение.", status_code=403))
+            with log_context(run_id=run_id):
+                state = await run_in_threadpool(
+                    drafts.apply_review, Config(), folder, user, revision, source_row, form["action"], fields,
+                )
+        except (review_ui.PreviewError, ValueError):
+            return _draft_private(HTMLResponse("Некорректное исправление. Проверьте предложение заново.", status_code=422))
+        except Exception as exc:
+            return _draft_private(_draft_error(exc))
+        target = f"/routes/{run_id}" if state["state"] == "completed" else f"/routes/{run_id}/draft"
+        return _draft_private(RedirectResponse(target, status_code=303))
 
     async def _draft_action(request, run_id, action):
         user = _require_user(request)
